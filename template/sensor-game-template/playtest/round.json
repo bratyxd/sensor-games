@@ -1,0 +1,17 @@
+{
+  "gameId": "sensor-game-template",
+  "seed": 6072344679851054149,
+  "steps": [
+    { "cmd": "wait_ticks", "ticks": 5 },
+    { "cmd": "assert_metric", "field": "sim:mode", "op": "==", "value": 0 },
+    { "cmd": "assert_metric", "field": "sim:active_targets", "op": "==", "value": 1 },
+    { "cmd": "wall_hit", "u": 0.50, "v": 0.55, "source": "synthetic" },
+    { "cmd": "wait_ticks", "ticks": 2 },
+    { "cmd": "assert_metric", "field": "sim:hits", "op": ">=", "value": 1 },
+    { "cmd": "assert_metric", "field": "sim:score", "op": ">=", "value": 100 },
+    { "cmd": "wall_hit", "u": 0.03, "v": 0.03, "source": "synthetic" },
+    { "cmd": "wait_ticks", "ticks": 2 },
+    { "cmd": "assert_metric", "field": "sim:misses", "op": ">=", "value": 1 },
+    { "cmd": "assert_metric", "field": "sim:tick", "op": ">=", "value": 9 }
+  ]
+}

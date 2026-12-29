@@ -1,0 +1,237 @@
+name: Deploy Catalog Manifest to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'catalog/**'
+      - '.github/workflows/pages-manifest.yml'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      catalog_artifact:
+        description: 'Optional workflow artifact name containing updated catalog/ files'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate & Stage Catalog Site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Updated Catalog Artifact (if invoked from publish-game)
+        if: ${{ inputs.catalog_artifact != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.catalog_artifact }}
+          path: catalog
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Validate Catalog Manifest & Assemble Pages Site
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const catalogDir = 'catalog';
+          const manifestPath = path.join(catalogDir, 'manifest.json');
+          if (!fs.existsSync(manifestPath)) {
+            throw new Error('Missing catalog/manifest.json');
+          }
+
+          const raw = fs.readFileSync(manifestPath, 'utf8');
+          const manifest = JSON.parse(raw);
+
+          if (typeof manifest.schemaVersion !== 'number' || manifest.schemaVersion < 1) {
+            throw new Error('Invalid schemaVersion in catalog/manifest.json');
+          }
+          if (!manifest.hub || typeof manifest.hub.version !== 'string') {
+            throw new Error('Missing hub metadata in catalog/manifest.json');
+          }
+          if (!Array.isArray(manifest.games)) {
+            throw new Error('games must be an array in catalog/manifest.json');
+          }
+
+          // Privacy guard on manifest.json
+          const emailMatches = raw.match(/\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g) || [];
+          const disallowed = emailMatches.filter((e) => {
+            const domain = e.split('@')[1].toLowerCase();
+            return !['example.com', 'example.org', 'example.net', 'resend.dev', 'users.noreply.github.com'].includes(domain);
+          });
+          if (disallowed.length > 0) {
+            throw new Error('Disallowed email address found in catalog/manifest.json');
+          }
+
+          const siteDir = '_site';
+          fs.rmSync(siteDir, { recursive: true, force: true });
+          fs.mkdirSync(siteDir, { recursive: true });
+
+          fs.copyFileSync(manifestPath, path.join(siteDir, 'manifest.json'));
+          fs.writeFileSync(path.join(siteDir, '.nojekyll'), '');
+
+          const thumbsSrc = path.join(catalogDir, 'thumbnails');
+          if (fs.existsSync(thumbsSrc)) {
+            fs.cpSync(thumbsSrc, path.join(siteDir, 'thumbnails'), { recursive: true });
+          }
+
+          const indexHtml = `<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>Sensor Wall Games Catalog</title>
+            <style>
+              :root { color-scheme: dark; --bg: #0f1422; --card: #182034; --border: #2a3654; --text: #eef2ff; --muted: #9aa7c7; --accent: #38bdf8; }
+              * { box-sizing: border-box; }
+              body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+              header { max-width: 1040px; margin: 0 auto; padding: 2rem 1.25rem 1rem; border-bottom: 1px solid var(--border); }
+              header h1 { margin: 0 0 0.25rem; font-size: 1.65rem; }
+              header p { margin: 0; color: var(--muted); }
+              .meta { display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 0.9rem; font-size: 0.9rem; color: var(--muted); }
+              .pill { background: var(--card); border: 1px solid var(--border); padding: 0.25rem 0.65rem; border-radius: 999px; }
+              a { color: var(--accent); text-decoration: none; }
+              a:hover { text-decoration: underline; }
+              main { max-width: 1040px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+              .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1.15rem; }
+              .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; display: flex; flex-direction: column; }
+              .thumb { aspect-ratio: 16 / 9; background: #101729; width: 100%; object-fit: cover; display: block; }
+              .body { padding: 1rem; display: flex; flex-direction: column; gap: 0.45rem; flex: 1; }
+              .title-row { display: flex; justify-content: space-between; align-items: baseline; gap: 0.5rem; }
+              .title-row h2 { margin: 0; font-size: 1.1rem; }
+              .ver { font-size: 0.8rem; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+              .desc { margin: 0; color: var(--muted); font-size: 0.92rem; flex: 1; }
+              .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 0.5rem; font-size: 0.82rem; color: var(--muted); }
+              .empty { padding: 2rem; text-align: center; color: var(--muted); border: 1px dashed var(--border); border-radius: 12px; }
+            </style>
+          </head>
+          <body>
+            <header>
+              <h1>Sensor Wall Games Catalog</h1>
+              <p>Static game distribution feed consumed by Sensor Wall Hub.</p>
+              <div class="meta" id="meta">
+                <span class="pill"><a href="./manifest.json">manifest.json</a></span>
+              </div>
+            </header>
+            <main>
+              <div id="grid" class="grid"></div>
+            </main>
+            <script>
+              (async () => {
+                const metaEl = document.getElementById('meta');
+                const gridEl = document.getElementById('grid');
+                try {
+                  const res = await fetch('./manifest.json', { cache: 'no-store' });
+                  const data = await res.json();
+                  const hubVer = (data.hub && data.hub.version) ? data.hub.version : 'unknown';
+                  const games = Array.isArray(data.games) ? data.games : [];
+
+                  const addPill = (text, href) => {
+                    const span = document.createElement('span');
+                    span.className = 'pill';
+                    if (href) {
+                      const a = document.createElement('a');
+                      a.href = href;
+                      a.textContent = text;
+                      span.appendChild(a);
+                    } else {
+                      span.textContent = text;
+                    }
+                    metaEl.appendChild(span);
+                  };
+                  addPill('Hub v' + hubVer, data.hub && data.hub.downloadUrl ? data.hub.downloadUrl : '');
+                  addPill(games.length + ' game(s)');
+                  if (data.generatedAt) addPill('Updated ' + data.generatedAt);
+
+                  if (games.length === 0) {
+                    const empty = document.createElement('div');
+                    empty.className = 'empty';
+                    empty.textContent = 'No games published in catalog/manifest.json yet.';
+                    gridEl.replaceWith(empty);
+                    return;
+                  }
+
+                  for (const g of games) {
+                    const card = document.createElement('article');
+                    card.className = 'card';
+                    if (g.thumbnailUrl) {
+                      const img = document.createElement('img');
+                      img.className = 'thumb';
+                      img.alt = g.name || g.id;
+                      img.src = g.thumbnailUrl;
+                      card.appendChild(img);
+                    }
+                    const body = document.createElement('div');
+                    body.className = 'body';
+                    const row = document.createElement('div');
+                    row.className = 'title-row';
+                    const h2 = document.createElement('h2');
+                    h2.textContent = g.name || g.id;
+                    const ver = document.createElement('span');
+                    ver.className = 'ver';
+                    ver.textContent = 'v' + (g.version || '0.0.0');
+                    row.append(h2, ver);
+                    const desc = document.createElement('p');
+                    desc.className = 'desc';
+                    desc.textContent = g.description || '';
+                    const foot = document.createElement('div');
+                    foot.className = 'foot';
+                    const sz = document.createElement('span');
+                    sz.textContent = g.sizeBytes ? (Math.max(1, Math.round(g.sizeBytes / 1024)) + ' KB') : '';
+                    const link = document.createElement('a');
+                    link.href = g.downloadUrl || '#';
+                    link.textContent = 'Download ZIP';
+                    foot.append(sz, link);
+                    body.append(row, desc, foot);
+                    card.appendChild(body);
+                    gridEl.appendChild(card);
+                  }
+                } catch (err) {
+                  gridEl.textContent = 'Unable to load manifest.json.';
+                }
+              })();
+            </script>
+          </body>
+          </html>
+          `.replace(/^          /gm, '');
+
+          fs.writeFileSync(path.join(siteDir, 'index.html'), indexHtml, 'utf8');
+          console.log(`Staged Pages catalog site (${manifest.games.length} game(s)).`);
+          EOF
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

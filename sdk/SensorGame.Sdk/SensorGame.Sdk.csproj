@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>SensorGame.Sdk</RootNamespace>
+    <AssemblyName>SensorGame.Sdk</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(BringSdkDir)\src\BringEngine\BringEngine.csproj" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+  </ItemGroup>
+</Project>

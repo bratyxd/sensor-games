@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <RootNamespace>TargetPop</RootNamespace>
+    <AssemblyName>TargetPop</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="src\**\*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(BringSdkDir)\src\BringEngine\BringEngine.csproj">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </ProjectReference>
+    <ProjectReference Include="..\..\sdk\SensorGame.Sdk\SensorGame.Sdk.csproj">
+      <Private>false</Private>
+      <ExcludeAssets>runtime</ExcludeAssets>
+    </ProjectReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="game.json" CopyToOutputDirectory="PreserveNewest" Link="game.json" />
+    <Content Include="assets\**\*"
+             Exclude="assets\**\*.png;assets\**\*.jpg;assets\**\*.jpeg;assets\**\*.bmp;assets\**\*.tga"
+             CopyToOutputDirectory="PreserveNewest"
+             LinkBase="assets" />
+    <Content Include="bundles\**\*.bpack"
+             CopyToOutputDirectory="PreserveNewest"
+             LinkBase="bundles" />
+  </ItemGroup>
+</Project>

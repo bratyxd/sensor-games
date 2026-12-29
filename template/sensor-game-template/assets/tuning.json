@@ -1,0 +1,13 @@
+{
+  "round_duration_sec": 60.0,
+  "target_radius_u": 0.055,
+  "kindergarten_radius_scale": 1.25,
+  "spawn_min_u": 0.16,
+  "spawn_max_u": 0.84,
+  "spawn_min_v": 0.22,
+  "spawn_max_v": 0.86,
+  "kindergarten_min_v": 0.32,
+  "kindergarten_max_v": 0.88,
+  "hit_points": 100,
+  "ripple_lifetime_sec": 0.45
+}

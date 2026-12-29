@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>SensorHub</RootNamespace>
+    <AssemblyName>SensorHub</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <!-- Self-contained single-file ReadyToRun desktop publish (strictly untrimmed for Bring Engine + collectible plugins) -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <PublishReadyToRun>true</PublishReadyToRun>
+    <PublishTrimmed>false</PublishTrimmed>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="$(BringSdkDir)\src\BringEngine\BringEngine.csproj" />
+    <ProjectReference Include="..\..\sdk\SensorGame.Sdk\SensorGame.Sdk.csproj" />
+    <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+  </ItemGroup>
+</Project>

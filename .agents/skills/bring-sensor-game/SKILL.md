@@ -1,0 +1,939 @@
+---
+name: bring-sensor-game
+description: Use when the user gives a game description or idea and wants a complete, playable, verified interactive-wall sensor game (RPLIDAR / soft-ball throw / wall touch) built from scratch with Bring Engine using the shared sensor-game template and added/exported to D:\personal\games\sensor-games\games\<slug>\ so SensorHub clients can fetch and play it ("make a sensor game", "wall game", "bring sensor game", /bring-sensor-game <description>), not when editing an existing game or working on Bring Engine or SensorHub itself.
+---
+
+# Make a Bring Engine Interactive-Wall Sensor Game from a Description
+
+Input: a game description (the skill arguments or the user's message). Output: a complete,
+deterministic Bring Engine **sensor-game plugin** created inside
+`D:\personal\games\sensor-games\games\<slug>\` from the shared template
+(`D:\personal\games\sensor-games\template\sensor-game-template\`), verified with `SimTests`
+and `SensorHub` headless + windowed playtests, exported via `scripts/export_game.ps1 -Game <slug>`
+into `<slug>-v<ver>.zip` + `catalog/manifest.json` + thumbnail, and ready to publish to
+`bratyxd/sensor-games` so remote `SensorHub` installations can fetch, verify, and play it.
+
+**Fixed local root (non-negotiable):** ALWAYS create, build, verify, and export every sensor
+game inside `D:\personal\games\sensor-games\games\<slug>\` — **regardless of the current
+working directory (`<cwd>`)**. NEVER scaffold a sensor game under `bring-games\`, `<cwd>`, or
+a standalone `.exe` repo, and NEVER run `git init` inside `games/<slug>/` (the root git
+repository is `D:\personal\games\sensor-games`).
+
+**Never ask the user anything.** The description is the whole brief. What it says is
+binding; fill every gap with an educated interactive-wall guess (soft-ball throw rules,
+45–90 s classroom round pacing, generous target sizing, art style, audio, win/lose/restart
+flow) and list the guesses in `games/<slug>/README.md` under `Assumptions`. A thin
+description means a focused, crisp wall game — not a question.
+
+**Security & Privacy (non-negotiable):** NEVER embed any personal email address, API key,
+credential, token, or private user PII in any game file, manifest, comment, test, or
+diagnostic string.
+
+---
+
+## Core Differences from `bring-game`
+
+Every standard Bring Engine rule from `bring-game` still applies (Zero-OOP data-oriented
+internals, Desktop CoreCLR `.NET 10`, zero-GC hot loops, native arenas, 3-folder
+`raw_assets/` / `assets/` / `bundles/` layout, BC1/BC3 `.bpack` compression with zero loose
+textures, authoring-first `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json`, `SimTests`,
+smooth restrained Juice, static `TextAnimFlags.None` text). **Eight rules specifically differ
+for interactive-wall sensor games:**
+
+1. **Repo & Layout (`games/<slug>/`, not a standalone `.exe`):** Games live under
+   `D:\personal\games\sensor-games\games\<slug>\` (copied from
+   `D:\personal\games\sensor-games\template\sensor-game-template\`) and register in the root
+   solution `D:\personal\games\sensor-games\SensorGames.sln`. They ship as lightweight plugin
+   bundles (`dist/games/<slug>-v<ver>.zip`) fetched by `SensorHub`, NOT ~107 MB standalone `.exe`s.
+2. **Plugin Contract (`SensorGame.Sdk` + `ISensorGamePlugin`):** Each game compiles as a
+   CoreCLR class library (`games/<slug>/<GameName>.csproj`, `<OutputType>Library</OutputType>`,
+   `~30–500 KB` `<GameName>.dll`) referencing `BringEngine` and `SensorGame.Sdk` with
+   `<Private>false</Private>` and `<ExcludeAssets>runtime</ExcludeAssets>` so `SensorHub`
+   loads and unloads it in-process inside a collectible `AssemblyLoadContext` (with
+   Windows-safe shadow copy). Metadata lives in `game.json` (`SensorGameManifest`).
+3. **Shared WallPulse Calibration & `WallHitInput` (Zero COM Ports in Games):** `SensorHub`
+   exclusively owns the Slamtec RPLIDAR serial port (`COM*`), WallPulse detector, and
+   `%LOCALAPPDATA%\InteractiveWall\lidar_calibration.json`. Games **NEVER** open COM ports
+   directly; they consume unified zero-GC `WallHitInput { U, V, Source, TickOrTimestamp }`
+   in normalized `[0, 1] x [0, 1]` wall space mapped to Bring Engine 720p ortho canvas
+   coordinates (`canvasX = u * (720f * aspect)`, `canvasY = (1f - v) * 720f`).
+4. **Interactive-Wall Soft-Ball Ergonomics:** Designed for a `3.0m x 2.0m` projected wall
+   (`~60 cm` above floor with a ball-return ramp), `8–10 cm` soft PU sponge balls thrown from
+   `1.8–2.5 m`: generous hitboxes (`>= 14–20 cm` physical diameter), high-contrast classroom
+   readability, immediate visual/audio impact feedback at `(canvasX, canvasY)`, lower-75%
+   accessibility / optional Kindergarten mode, and **zero** reliance on hover, drag,
+   keyboard-only gameplay, or a visible OS cursor.
+5. **Common Overlay & Settings Integration (`SensorHub`):** `SensorHub` renders a permanent
+   common overlay on `DepthOrder = 110, LayerMask = 1u << 29` (ESC menu, Settings, Display
+   Picker, WallPulse Calibration, Send Feedback, Back to Hub). Games MUST pause/ignore wall
+   hits when `RuntimeFlags.IsOverlayOpen` (`OverlayOpen != 0`) is true, honor
+   `IsSoundEnabled`/`MasterVolume` (plus `IsKindergartenMode`/`IsReducedMotion`), never render
+   on layers `1u << 29` or `1u << 30`, and **never** duplicate cursor, display, calibration,
+   or Feedback UI inside the game.
+6. **Mandatory Debug & "Bug It Later" Hooks:** Every game MUST ship pure deterministic
+   `src/Simulation/` + `tests/SimTests/SimTests.csproj`, zero-reflection `TryGetMetric`,
+   zero-GC `WriteDiagnostics(Span<char>)` (feeding `SensorHub`'s Send Feedback reports with
+   reproducible state), `playtest/round.json` with deterministic `wall_hit (u, v)` steps
+   verified via `SensorHub --headless --playtest-game games/<slug>` + windowed playtest, and
+   explicit cleanup of game-owned `AudioSystem` clips/voices and custom `ShaderHandle`s in
+   `Shutdown(in SensorGameHostContext)` so repeated Hub <-> Game switching leaks **0 native
+   bytes**.
+7. **Bring Engine Packing & Quality Gates Retained in Full:** Canonical 3-folder layout
+   (`raw_assets/<bundle>/` -> `BringPacker` -> `bundles/<bundle>.bpack`), zero loose
+   `.png`/`.jpg`/`.bmp`/`.tga` textures in exported packages, 0 GC hot loop,
+   `NativeMemoryTracker.LiveBytes == 0`, art/silhouette/audio polish, and multimodal visual
+   inspection of real screenshots.
+8. **Hub Export & Catalog Publishing:** Register in `SensorGames.sln`, run
+   `scripts/export_game.ps1 -Game <slug>` (verifies zero loose textures, emits
+   `<slug>-v<ver>.zip` + SHA-256, updates `catalog/manifest.json` + thumbnail), verify inside
+   `SensorHub` (headless + windowed + interactive switch test), and publish via
+   `scripts/publish_game.ps1 -Game <slug>` (or PR/push to `bratyxd/sensor-games`).
+
+---
+
+## Workflow
+
+Two roles. **Planning agent (`Neon xhigh`) plans and checks; implementer agent (`Neon high`)
+implements.** You (running on **Neon xhigh**) do steps 1–6 and 8 yourself. Step 7 (the game,
+its assets, its `SimTests` and `playtest/round.json`) goes to a **Neon high** subagent that
+works from `games/<slug>/PLAN.md`. Do not write gameplay code yourself, and do not hand over
+without a complete `PLAN.md`.
+
+Commit inside `D:\personal\games\sensor-games` after every step that leaves the workspace
+building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<slug>): ...`,
+`playtest(<slug>): ...`). Never `git init` inside `games/<slug>/`.
+
+1. **Read the brief twice.** List every concrete requirement (theme, ball-throw feel,
+   mechanics, game modes such as Co-op / 1v1 / 2v2 / Relay / Kindergarten, round duration,
+   counts, named references). That checklist is the acceptance gate in step 8.
+2. **References.** For every game, sport, show, artist, style, or link the description names,
+   search the web and read or inspect it before designing: what the mechanic is, how it feels
+   when adapted to throwing soft balls at a 3m wall, and what it looks like. Record URLs and
+   takeaways under `References` in `games/<slug>/README.md`. Keep the game's name, characters,
+   art, audio, and layouts original.
+3. **Sync SDK & inspect contracts.** Inside `D:\personal\games\sensor-games`:
+   - Run `powershell -NoProfile -File scripts/get_sdk.ps1` to ensure Bring Engine SDK
+     (`v0.26.0` or latest tag configured by the repo) is cached under `~/.bring/sdk/<tag>/`
+     and `.bring-sdk.props` is live.
+   - Read `sdk/SensorGame.Sdk/` contract source files (`ISensorGamePlugin.cs`,
+     `SensorGameManifest.cs`, `SensorGameHostContext.cs`, `WallCalibration.cs`,
+     `WallHitTypes.cs`, `DiagnosticsFormatter.cs`, `PlaytestScript.cs`) AND inspect
+     `template/sensor-game-template/` and `scripts/export_game.ps1` so every symbol, field,
+     and CLI flag in `PLAN.md` is verified against the real workspace, not remembered.
+4. **Scaffold from the shared template.** Pick a short kebab-case `<slug>` and `PascalCase`
+   `<GameName>`:
+   - Copy `D:\personal\games\sensor-games\template\sensor-game-template\` into
+     `D:\personal\games\sensor-games\games\<slug>\`.
+   - Rename `GameTemplate.csproj` -> `<GameName>.csproj` at the game root (and optionally add
+     `<GameName>.bproj` pointing `startup_scene` to `assets/scenes/<main>.blevel.json` with
+     `engine_version` matching SDK `0.26.0`+ when using `BringEditor`; omit deprecated
+     `assets_dir`/`raw_assets_dir` fields). Update `<AssemblyName>`, `<RootNamespace>`, and
+     C# namespaces from `GameTemplate` to `<GameName>`.
+   - Update `games/<slug>/game.json` (`id`: `<slug>`, `name`, `version`: `"0.1.0"`,
+     `description`, `entryType`: `"<GameName>.View.<GameName>Plugin"`, `minHubVersion`:
+     `"0.1.0"`, `author`, `tags`, `thumbnail`: `"thumbnail.png"`).
+   - Register both `games/<slug>/<GameName>.csproj` and
+     `games/<slug>/tests/SimTests/SimTests.csproj` in
+     `D:\personal\games\sensor-games\SensorGames.sln` (`dotnet sln SensorGames.sln add ...`).
+5. **Skeleton builds and passes headless smoke test.**
+   - Run `dotnet build games/<slug>/<GameName>.csproj -c Release` and
+     `dotnet test games/<slug>/tests/SimTests/SimTests.csproj -c Release` (zero warnings, zero
+     errors).
+   - Pack `raw_assets/main/` -> `bundles/main.bpack` via `BringPacker` and confirm
+     `dotnet run --project hub/SensorHub/SensorHub.csproj -c Release -- --headless --playtest-game games/<slug>`
+     loads the plugin, ticks cleanly, and shuts down with 0 native leaks.
+   - Write `games/<slug>/README.md` (concept, wall-play rules, player modes/age suitability,
+     tuning knobs, Assumptions, References). Commit scaffold.
+6. **Plan.** Write `games/<slug>/PLAN.md` (see *The plan* below). Commit `PLAN.md`.
+7. **Implement: hand `PLAN.md` to the `Neon high` implementer** (see *The implementer*). It
+   builds the game feature by feature, creates/packs assets with `CREDITS.md`, authors
+   `playtest/round.json`, verifies `SimTests` + `SensorHub` playtests, and commits each
+   working feature cleanly.
+8. **Final gate, export & publish — run by you, not read from the implementer's report.**
+   Verify every gate yourself inside `D:\personal\games\sensor-games`:
+   - Every item from step 1 is implemented (or explicitly documented in `README.md` with the
+     reason).
+   - `dotnet build games/<slug>/<GameName>.csproj -c Release` and
+     `dotnet test games/<slug>/tests/SimTests/SimTests.csproj -c Release` pass with **0
+     warnings** (rules, `ComputeStateHash` determinism, 0 GC bytes, 0 native leaks, overlay
+     pause behavior), and nothing under `games/<slug>/src/Simulation/` mentions `SDL3`,
+     `BringEngine.Rendering`, `.View`, or `System.IO.Ports`.
+   - `games/<slug>/<GameName>.csproj` sets `<Private>false</Private>` and
+     `<ExcludeAssets>runtime</ExcludeAssets>` on `BringEngine` and `SensorGame.Sdk`, and
+     nothing in the plugin opens a COM port or duplicates Hub settings/calibration/feedback UI.
+   - Pack all bundles via `BringPacker` (`raw_assets/<bundle>` -> `bundles/<bundle>.bpack`,
+     typically `raw_assets/main` -> `bundles/main.bpack`).
+   - Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game <slug>` and confirm:
+     - `BringPacker --verify-no-loose-textures` passes with exit code 0 (ZERO loose
+       `.png`/`.jpg`/`.jpeg`/`.bmp`/`.tga` textures inside `assets/`, `bundles/`, or the
+       exported zip).
+     - `dist/games/<slug>-v<ver>.zip` and `dist/games/<slug>-v<ver>.sha256` exist, containing
+       ONLY `game.json`, `<GameName>.dll`, `assets/**`, and `bundles/**/*.bpack` (NO
+       `BringEngine.dll`, `SensorGame.Sdk.dll`, `SDL3*.dll`, or loose images).
+     - SHA-256 and size are written to `catalog/manifest.json`, and
+       `catalog/thumbnails/<slug>.png` renders crisply.
+   - Run `SensorHub --headless --playtest-game games/<slug>` (and also verify an extracted
+     copy of `dist/games/<slug>-v<ver>.zip` passes `--headless --playtest-game <extracted-dir>`):
+     passes all `sim:*` assertions, logs `Native leaks: 0 bytes (0 blocks)`, no `LinearArena
+     overflow`.
+   - Run windowed `SensorHub --playtest-game games/<slug>` (or `--launch-game games/<slug>
+     --windowed --frames N --screenshot <png>`) and **open every generated screenshot**:
+     - Check `DRAWS` / `SETPASS` match `PLAN.md`'s rendering budget.
+     - Inspect screenshot pairs two frames apart across a ball hit and a round/target
+       destruction event: crisp immediate impact feedback at `(canvasX, canvasY)`, smooth
+       restrained motion (`OutCubic`/`InOutSine`), static `TextAnimFlags.None` text, strong
+       classroom-projector contrast, no HUD overlap with the Hub overlay corner or
+       `ProfilerOverlay` (`TopRight`, `480 x 236`).
+     - Confirm `WriteDiagnostics` output includes game id/version, seed, tick, mode/phase,
+       score, entity counts, and recent hits with zero PII.
+   - Confirm Hub <-> Game <-> Hub plugin switching (or repeated playtest unload/reload) leaks
+     **0 native bytes** (`Shutdown` explicitly unloads all game audio clips/voices & custom
+     shaders).
+   - Confirm `git status` is clean, commits are focused, no file under `$sdk` was edited, and
+     no personal email/secret exists anywhere in `games/<slug>/`.
+   - If publishing to `bratyxd/sensor-games`, run
+     `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game <slug> -DryRun`
+     first, then without `-DryRun` (or push/open PR per repo workflow).
+   - Anything that fails goes back to the same implementer as a short fix list; then re-run
+     the Final Gate. Report: game slug/version, exported zip & SHA-256, wall play summary,
+     assumptions, measured `DRAWS`/`SETPASS`, and anything not verified.
+
+---
+
+## The Plan (`games/<slug>/PLAN.md`)
+
+`PLAN.md` is everything the implementer knows about the game: it has not seen the brief, the
+references, or this conversation. Write it ONLY after grepping `$sdk/src/BringEngine`,
+`$sdk/docs/agents/`, and `D:\personal\games\sensor-games\sdk\SensorGame.Sdk\`. Its 8 parts,
+in order:
+
+1. **Brief.** The description word for word, plus the step 1 acceptance checklist.
+2. **Interactive-Wall Design.** The game in a paragraph; ball-throw feel ("what does hitting
+   the wall feel like?"); player modes (Co-op / 1v1 / 2v2 / 3v3 / Relay) & round timer
+   (45–90 s); physical hitbox sizes in cm & normalized wall units (`>= 14–20 cm` diameter);
+   lower-75% / Kindergarten reachability plan; screens/phases (Title/Mode Select -> Active
+   Round -> Round Summary + Play Again wall button); win/lose/restart rules;
+   `input.RuntimeFlags.IsOverlayOpen` pause handling; reference takeaways; and assumptions.
+3. **Data & Authoring.**
+   - `game.json` (`SensorGameManifest` values) and optional `<GameName>.bproj`
+     (`startup_scene`, when opening scenes in `BringEditor`).
+   - Source assets under `raw_assets/<bundle>/` (sprites, `.rig2d.json`, `.glb`, `.ttf`,
+     `pack.json` with 9-slice borders & explicit `"atlas": false` overrides) -> compiled
+     `bundles/<bundle>.bpack` with canonical packed asset keys (`<bundle-rel-no-ext>`).
+   - Catalog thumbnail (`games/<slug>/thumbnail.png` at game root matching `game.json`'s
+     `"thumbnail": "thumbnail.png"`, or `raw_assets/meta/thumbnail.png` — kept OUTSIDE
+     gameplay `assets/` so `scripts/export_game.ps1` copies it to
+     `catalog/thumbnails/<slug>.png` and never packs loose images inside the game zip!).
+   - Every editor-openable authoring file under `assets/`:
+     - `assets/scenes/*.blevel.json` (static stage, props, lights, cameras, colliders,
+       `LevelMarkerData` markers; same/similar `"objects"` grouped under shared
+       `"kind": "Empty"` identity-transform parents via 0-based `"parentIndex"`),
+     - `assets/ui/*.ui.json` (HUD frame, mode select, round summary — never duplicating Hub
+       settings/calibration/feedback),
+     - `assets/looks/*.look.json` (high-contrast projector-friendly lighting & Post-FX),
+     - `assets/vfx/*.vfx.json` (ball-impact ripple/burst & target reaction presets),
+     - `assets/shaders/*.hlsl` (only if needed; prefer built-in shaders to minimize teardown
+       surface),
+     - `assets/audio/*.wav` / `*.ogg` (punchy hit/miss/score/round SFX & optional music),
+     - `assets/tuning.json` (every gameplay balance, hitbox size, timer, and juice value).
+4. **Code & Plugin Contract.**
+   - Plugin entry `<GameName>Plugin : ISensorGamePlugin` (thin cold-path facade holding
+     unmanaged `GameSimState*`, `GameViewState*`, and `GameAllocators*` allocated in the
+     per-game arena; delegates to `static unsafe` systems; explicit `Shutdown` cleanup of
+     every `AudioClipHandle`/`AudioVoiceHandle`/`AudioStreamHandle` and custom `ShaderHandle`).
+   - `src/Simulation/` (pure unmanaged structs + `static unsafe` `GameSimSystems`, `Fix32`/
+     `FixVec2`/`FixVec3`/`DetMath`/`DetRng`, SoA arrays): `GameSimState`, `TuningConfig`,
+     `SimEventKind`, `SimEvent`, recent-hit ring buffer (`WallHitBuffer` or fixed array),
+     `StepFixed` consuming `input.Hits` (`ReadOnlySpan<WallHitInput>`, iterating ALL hits in
+     the tick + respecting `input.RuntimeFlags.IsOverlayOpen` and `IsKindergartenMode`),
+     `ComputeStateHash`, `TryGetMetric`, `WriteDiagnostics`, and every unit test in
+     `tests/SimTests/SimTests.csproj`.
+   - `src/View/`: `GameAssets` bundles (`bundles/main.bpack` + optional scene bundles),
+     `GameViewState` handle pools, `GameViewSystems` (`OnLoad`, `OnUnload`, `OnViewSync`,
+     `ExtractRender`), camera layer setup (Game HUD strictly `DepthOrder = 100, LayerMask =
+     1u << 31`, leaving Hub overlay `DepthOrder = 110, LayerMask = 1u << 29` and
+     `ProfilerOverlay` `DepthOrder = 1000, LayerMask = 1u << 30` completely untouched), and
+     `WallCalibration.WallToCanvas` mapping.
+   - Memory arenas & rendering budget (`DRAWS` and `SETPASS` targets, shared materials/atlas,
+     SoA tables with capacities & arenas, any `JobSystem` background work + cancellation).
+   - Exact Bring Engine & `SensorGame.Sdk` types/methods grepped from `$sdk` and
+     `sdk/SensorGame.Sdk/`.
+5. **Assets.** Required 2D HD art (`bring-2d-art` preset or custom Art Bible), rigged 2D
+   characters (`text-to-2d-rig`), 3D `.glb` models, SFX/music, `.ttf` font, and CC0 sources.
+6. **Juice.** A table mapping every `SimEventKind` (including **WallHitMiss**, **TargetHit**,
+   **TargetDestroy**, **Combo/Bonus**, **HazardHit**, **ModeSelected**, **RoundStart**,
+   **CountdownTick**, **RoundEnd/Win**) to smooth, immediate, event-proportional feedback
+   across fitting channels (impact-point ripple/flash, `OutCubic`/`InOutSine` recoil/scale
+   tween, modest `8–16` particles, infrequent light trauma `0.15f–0.25f` only on major
+   impacts, `AudioSystem` pitch-varied SFX respecting `SoundEnabled`/`MasterVolume`, static
+   `TextAnimFlags.None` floating score popups) + its `assets/tuning.json` row.
+7. **Features, in build order.** One concrete line per feature (naming SoA fields, systems,
+   tuning keys, `SimTests` check, and `SensorHub --playtest-game` metric/screenshot check).
+   Each line = one clean commit.
+8. **Play-test (`playtest/round.json`).** Step-by-step deterministic wall-hit script using
+   `wall_hit (u, v)` covering: start screen -> throw at mode button -> hit active target(s) ->
+   miss feedback check -> screenshot pairs 2 frames apart across hit & major event -> verify
+   `input.RuntimeFlags.IsOverlayOpen` pause (in `SimTests`) -> finish round -> restart round,
+   with exact `sim:*` and `engine:*` assertions.
+
+---
+
+## The Implementer
+
+One subagent for the whole plan, running on **Neon high** (planner/reviewer runs on **Neon
+xhigh**), invoked with `subagent_type: "general-purpose"`, `model: "neon-high"` (or the Neon
+high option in your harness):
+
+```
+Implement the interactive-wall sensor game planned in D:\personal\games\sensor-games\games\<slug>\PLAN.md.
+- Repo root: D:\personal\games\sensor-games. Work ONLY inside games\<slug>\ (do NOT edit sdk/, hub/, services/, template/, or other games/).
+- Engine SDK: <$sdk>. Read AGENTS.md, src/ShowcaseGame/AGENT_README.md, and relevant docs/agents/*.md first.
+- Sensor SDK: D:\personal\games\sensor-games\sdk\SensorGame.Sdk\. Read ISensorGamePlugin.cs, SensorGameHostContext.cs, SensorGameManifest.cs, WallCalibration.cs, WallHitTypes.cs, DiagnosticsFormatter.cs, and PlaytestScript.cs first. Grep real types/fields before writing code.
+- Rules: read <absolute path of this SKILL.md> in full. All sections are binding, along with $sdk/AGENTS.md wherever this skill is silent.
+- Build every feature in PLAN.md in order, committing inside D:\personal\games\sensor-games with specific `git add` paths after each working feature (never `git init` inside games/<slug>/). Verify `dotnet build`, `dotnet test games/<slug>/tests/SimTests/SimTests.csproj`, `BringPacker`, and `SensorHub --headless --playtest-game games/<slug>` at each feature; then add assets + CREDITS.md, thumbnail.png, and full playtest/round.json.
+- Never embed any personal email address or secret anywhere. Never open COM ports or duplicate Hub overlay/calibration/settings/feedback UI.
+- Ask nothing. Where PLAN.md is wrong or silent, decide and log the decision under "Deviations" at the end of PLAN.md.
+- Final message: features done, deviations, measured DRAWS/SETPASS, and anything not verified.
+```
+
+If it stops early, resume the same implementer agent. Do not spawn a duplicate implementer and
+do not write gameplay code yourself.
+
+---
+
+## Plugin Contract (`SensorGame.Sdk`) & `SensorHub` Host Lifecycle
+
+Always grep `D:\personal\games\sensor-games\sdk\SensorGame.Sdk\` for exact method signatures
+and field names before writing code.
+
+### 1. Project Reference Rules (`games/<slug>/<GameName>.csproj`)
+
+- `<OutputType>Library</OutputType>` and `<CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>`
+  (CoreCLR `.NET 10`, inherits root `Directory.Build.props` with `AllowUnsafeBlocks=true`,
+  `TreatWarningsAsErrors=true`, `Nullable=enable`, `Deterministic=true`, `ImplicitUsings=disable`).
+- Reference `BringEngine` (`$(BringSdkDir)\src\BringEngine\BringEngine.csproj`) and
+  `..\..\sdk\SensorGame.Sdk\SensorGame.Sdk.csproj` with **`<Private>false</Private>`** AND
+  **`<ExcludeAssets>runtime</ExcludeAssets>`** so the plugin output contains ONLY
+  `<GameName>.dll` (+ `game.json`, `assets/`, `bundles/*.bpack`), never duplicate copies of
+  `BringEngine.dll`, `SDL3-CS.dll`, or `SensorGame.Sdk.dll`.
+- **Zero-OOP Boundary Rule:** `ISensorGamePlugin` (typically `src/View/<GameName>Plugin.cs`,
+  `entryType: "<GameName>.View.<GameName>Plugin"`) is the **only** interface/class boundary,
+  used exclusively by `SensorHub`'s collectible `AssemblyLoadContext` to locate and drive the
+  plugin. Inside `src/Simulation/` and `src/View/`, keep 100% Bring Engine Zero-OOP
+  discipline: `[StructLayout(LayoutKind.Sequential)]` unmanaged structs, `public static unsafe
+  class <Feature>System` methods, 32-bit generational handles, and `delegate*<...>` callbacks.
+
+### 2. `ISensorGamePlugin` Required Methods
+
+| Method | Thread / Path | Responsibility |
+|---|---|---|
+| `SensorGameManifest GetMetadata()` | Cold (load) | Returns manifest matching `game.json` (`id`, `name`, `version`, `entryType`, `minHubVersion`, etc.). |
+| `bool Initialize(in SensorGameHostContext host, string gameRootDir)` | Main Thread (quiescent barrier) | Allocates simulation/view tables via `host.Allocators` (`GameAllocators*`), loads `assets/tuning.json` (`Utf8JsonReader`), registers bundles (`bundles/main.bpack` etc. on `host.Bundles`) & scenes (`host.Scenes`), loads authored `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json`, loads game `AudioSystem` clips (caching every `AudioClipHandle` for `Shutdown`), logs init via `host.LogInfo(...)`. |
+| `void StepFixed(in SensorGameFrameInput input, float dt)` | Logic Thread (0 GC) | Pure deterministic `Fix32` simulation tick (`1/60s`). If `input.RuntimeFlags.IsOverlayOpen` is true, pause timers/spawns and ignore wall hits! Otherwise iterate ALL `WallHitInput` items in `input.Hits` + fallback `input.Input`, honor `input.RuntimeFlags.IsKindergartenMode`, update rules, append `SimEvent`s, and record recent hits in a fixed ring buffer for `WriteDiagnostics`. |
+| `void ViewSync(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Reads `GameSimState`, drains `SimEvent`s, drives handle-safe sprites/rigs/meshes/particles/tweens/SDF text in `host.World`, triggers `AudioSystem` SFX (only when `host.RuntimeFlags.IsSoundEnabled` is true, scaled by `host.RuntimeFlags.MasterVolume`), updates `SceneSystem.ViewSyncActiveScenes`. NEVER calls SDL3/GPU APIs. |
+| `void ExtractRender(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Pre-extraction hook executed after `ViewSync` and before Hub extracts the shared `RenderPacket`. Update `*host.ActiveLighting`, `*host.ActivePostFx`, `*host.ActiveClearColor`, or final render transforms on the game's cameras (`DepthOrder <= 100`, never `1u << 29` or `1u << 30`). |
+| `bool TryGetMetric(ReadOnlySpan<char> field, out double value)` | Any (0 GC, 0 reflection) | Exposes `sim:tick`, `sim:score`, `sim:mode`, `sim:phase`, `sim:time_remaining`, `sim:hits_total`, `sim:hits`, `sim:misses`, `sim:active_targets`, and game-specific metrics (support both `sim:<name>` and `<name>`) for `SimTests` and `playtest/round.json`. |
+| `int WriteDiagnostics(Span<char> destination)` | Cold / Feedback (0 GC) | Writes structured non-PII diagnostic text via `DiagnosticsWriter` / `DiagnosticsFormatter` (`SensorGame.Sdk.Debug`) or `Span<char>.TryWrite`: game `id`/`version`, RNG `seed`, `tick`, `mode`/`phase`, `score`, active entity counts, and last N `WallHitInput`s `(u, v, source, tick)`. Attached automatically by `SensorHub` when a user submits **Send Feedback**. |
+| `void Shutdown(in SensorGameHostContext host)` | Main Thread (quiescent barrier) | **CRITICAL ZERO-LEAK CONTRACT:** Stop and unload ALL game-owned `AudioVoiceHandle`s, `AudioClipHandle`s, `AudioStreamHandle`s, and any custom `ShaderHandle`s; cancel & `Complete` any `JobSystem` handles; release any game-owned native allocations before `SensorHub` tears down `SceneManager`, `BundleManager`, `GameAllocators`, per-game arena, and collectible `AssemblyLoadContext` with **0 native bytes leaked**. |
+| `void OnMainThreadSync(in SensorGameHostContext host)` *(optional default)* | Main Thread (quiescent barrier) | Optional hook for multi-scene transitions or deferred GPU uploads between frames. |
+
+### 3. `game.json` (`SensorGameManifest`) Schema
+
+Every game ships `games/<slug>/game.json` (copied into `dist/games/<slug>-v<ver>.zip`):
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "castle-siege",
+  "name": "Castle Siege",
+  "version": "0.1.0",
+  "description": "Throw soft balls to topple rival castles in chaotic 60-second physics duels.",
+  "entryType": "CastleSiege.View.CastleSiegePlugin",
+  "minHubVersion": "0.1.0",
+  "author": "Sensor Games Studio",
+  "tags": ["2v2", "physics", "action", "ages-6-14"],
+  "thumbnail": "thumbnail.png"
+}
+```
+
+Keep `id` strictly kebab-case matching the folder name `<slug>`, and bump semantic `version`
+(`MAJOR.MINOR.PATCH`) on every exported release.
+
+---
+
+## WallPulse Calibration & Sensor Input
+
+`SensorHub` shares machine-level LiDAR calibration with **WallPulse** at:
+`%LOCALAPPDATA%\InteractiveWall\lidar_calibration.json` (`schemaVersion: 1`, crash-safe
+atomic `.tmp` WriteThrough -> `File.Replace` + `.bak` fallback):
+
+- `mountSide`: `0` (Top) or `1` (Bottom)
+- `centerXMm`, `centerYMm`: wall center in raw sensor Cartesian mm
+- `rightX`, `rightY`, `downX`, `downY`: orthonormal basis vectors (`WallCalibration.EnsureOrthonormal`)
+- `wallWidthMm`, `wallHeightMm`: active wall dimensions in mm (default `3000 x 2000`, clamped `500..10000 x 400..8000`)
+- `comPort`: `"AUTO"` or explicit `"COM3"`, etc.
+- `bgCaptured`: `bool` + `bgMinDistMm[720]` (720 half-degree background bins)
+
+### Hard Rules for Game Plugins
+
+1. **NEVER open a COM port or read `lidar_calibration.json` directly in a game plugin.**
+   Windows COM ports are exclusive; `SensorHub` keeps the RPLIDAR spinning continuously across
+   Hub <-> Game switches (`LidarSerialSystem` + `RplidarProtocol` + `WallHitDetectorSystem`
+   in `SensorGame.Sdk.Wall`) and delivers unified hits into `StepFixed` (`input.Hits`).
+2. **Consume unified zero-GC `WallHitInput`:**
+   - Fields: `float U`, `float V`, `WallHitSource Source` (`Mouse = 0`, `Lidar = 1`,
+     `Synthetic = 2`), `ulong TickOrTimestamp`.
+   - Normalized wall coordinates `(u, v) ∈ [0, 1] x [0, 1]`: `(0, 0)` = top-left of projected
+     active wall, `(1, 1)` = bottom-right.
+   - LiDAR ball hits, `Mouse Test Click` (`MouseX / viewportW, MouseY / viewportH`), and
+     headless `playtest/round.json` `wall_hit` commands all enter through the **exact same**
+     `WallHitInput` pipeline — never branch gameplay rules on `Source`!
+3. **Iterate the entire hit span every tick:** Up to 6 kids throw simultaneously at a 3m wall;
+   `StepFixed` receives `ReadOnlySpan<WallHitInput>` which may contain `0..N` hits on the same
+   tick. Process every hit in order deterministically.
+4. **Canonical 720p Ortho Coordinate Mapping:** Use
+   `WallCalibration.WallToCanvas(u, v, aspect, out canvasX, out canvasY)`:
+   - `uiW = 720f * aspect` (`aspect = viewportWidth / viewportHeight`, 1280 at 16:9, 1080 at 3:2)
+   - `canvasX = u * uiW`
+   - `canvasY = (1f - v) * 720f`
+   - **Simulation coordinate recommendation:** Store gameplay coordinates either in normalized
+     wall space (`Fix32` `[0, 1] x [0, 1]`, aspect-aware via wall physical aspect `3:2` or
+     virtual `1280 x 720` mapped linearly from `(u, v)`) so `SimTests` runs identically
+     regardless of monitor resolution! In `View`, project via `WallToCanvas` so `16:9`, `16:10`,
+     and `3:2` projectors never stretch or misalign hitboxes with rendered visuals.
+5. **Wall-Hit UI Button Gotcha (`UiSystem`):** Bring Engine's `UiSystem.BeginFrame` reads
+   `MouseX`/`MouseY`/`IsMouseDown(0)` + Keyboard/Gamepad — it does **NOT** natively read
+   `WallHitInput` or `InputState.Touches`. Therefore, for in-game interactive buttons (Start,
+   Mode Select, Kindergarten Toggle, Play Again):
+   - **Preferred:** Hit-test `WallHitInput (u, v)` directly against generous normalized button
+     rects in `src/Simulation/`! That makes every menu transition 100% deterministic,
+     ball-throwable, Mouse-Test clickable, and verifiable in `SimTests` and
+     `playtest/round.json`.
+   - Use `assets/ui/*.ui.json` + `UiSystem` for clean visual layout & HUD rendering matching
+     those exact rects.
+
+---
+
+## Interactive-Wall Game Design Ergonomics
+
+Every sensor game targets a real physical classroom / activity-center installation:
+- **Projection Surface:** Short-throw ceiling projector displaying a **`3.0m x 2.0m`** active
+  wall starting **`~60 cm` above the floor** (sloped soft ball-return ramp occupies the bottom
+  60 cm dead zone so thrown balls roll back to players automatically).
+- **Sensor:** Slamtec RPLIDAR A2M12 (Top or Bottom mount), 720-bin background mask, single-
+  linkage blob clustering, spatial/temporal debounce (`~220 mm`, `~0.28 s`).
+- **Projectile:** **`8–10 cm` bright matte soft PU sponge balls** (~30–60 g) thrown from a
+  **`1.8–2.5 m`** throw line (kids stay out of projector beam -> zero shadows and zero LiDAR
+  body occlusion).
+
+Design every game around these binding physical constraints:
+
+1. **Generous Hitboxes (`>= 14–20 cm` physical diameter):**
+   - A `16 cm` target on a `3.0m x 2.0m` wall is `~0.053` of wall width (`~0.08` of wall
+     height). Never create targets or buttons smaller than `~0.06` width x `~0.09` height
+     (`>= 75 x 65` virtual 720p units), and make interactive buttons huge (`>= 180 x 90`
+     virtual units, `>= 35 cm` wide on the wall) with clear spacing (`>= 20 cm` apart) so
+     adjacent options are never accidentally triggered by one throw or swallowed by the
+     `220 mm` debounce radius.
+   - Make hitboxes slightly forgiving (`+15–25%` radius padding beyond the visual silhouette).
+2. **High-Contrast Projected Readability:**
+   - Ceiling projectors in lit rooms wash out subtle dark-on-dark palettes. Use vibrant,
+     high-contrast foreground silhouettes with thick crisp outlines or rim contrast against
+     clean, uncluttered mid/dark or bright-sky backgrounds.
+   - Keep HUD fonts large and legible from `3+ m` away (minimum `28–42 pt` virtual 720p for
+     scores/timers, `48–72 pt` for titles/round results), strictly static (`TextAnimFlags.None`).
+3. **Instantaneous Impact-Point Confirmation (< 16 ms):**
+   - Every `WallHitInput` — **including misses!** — MUST trigger immediate visual + audio
+     feedback centered at exact `(canvasX, canvasY)`: a crisp expanding impact ring / splash /
+     spark burst on hit, and a subtle muted puff/ring + soft thud on miss. Kids throwing soft
+     balls need instant proof that the wall felt their shot.
+4. **Fast, Energetic Classroom Rounds (45–90 seconds):**
+   - School classes have 20–30 students rotating through. Default rounds to `45–90 s` with
+     escalating tension in the final 10 seconds, clear celebration on round end, and a huge
+     lower-wall **"PLAY AGAIN"** target so the next group starts with one throw (no keyboard
+     operator needed).
+   - Design naturally for **multi-player simultaneous throws** (Co-op 2–6 kids, 1v1/2v2/3v3
+     split-wall zones, or two-lane Relay Race) where `N` balls hitting different targets on the
+     same frame all register cleanly.
+5. **Kindergarten / Lower-75% Accessibility:**
+   - Keep all required menu buttons and primary gameplay targets reachable in the **lower 75%
+     of the wall (`v ∈ [0.25, 0.94]`)**, or offer a prominent wall-hittable **Kindergarten /
+     Easy Mode** toggle that scales target hitboxes up (`+25%`) and restricts spawns to
+     `v ∈ [0.30, 0.92]` (ages 4–6 throwing from `~1 m` closer).
+   - Reserve the upper 20–25% (`v < 0.22`) for scoreboards, timers, sky/spectacle, and bonus
+     high-skill targets — never trap required buttons at the very top edge.
+6. **Zero Hover, Zero Drag, Zero Cursor, Zero Keyboard-Only Gameplay:**
+   - Soft balls produce discrete point impacts (`WallHitInput`), NOT continuous mouse hover or
+     drag trails. Never require hover tooltips, press-and-hold charging, right-click, keyboard
+     movement, or a visible OS cursor (`SensorHub` hides the OS cursor during play via
+     `PlatformSystem.SetCursorVisible(ref window, false)` and never calls `SetMouseLock`).
+   - Keyboard/gamepad bindings (`Space`/`Enter`/`GamepadButton.South` for optional quick
+     restart or debug testing) are fine as convenience shortcuts, never as required controls.
+
+---
+
+## Common Overlay & `SensorHub` Settings Integration
+
+`SensorHub` owns the permanent global shell above every loaded game plugin. Respect these
+layer, input, and UX boundaries unconditionally:
+
+### 1. Camera Layer & `DepthOrder` Contract
+
+Within a single camera, Bring Engine's `BatchRenderer` draws **all sprites before all SDF
+text**. To prevent z-fighting or text bleeding through modal overlays, camera layers are
+strictly partitioned:
+
+| Camera Owner | `DepthOrder` | `LayerMask` | `ClearFlags` | Notes |
+|---|---|---|---|---|
+| Game 3D / World | `0` | `1u << 0` (or `0..28`) | `Color \| Depth` | Optional 3D perspective or 2D world ortho |
+| Game 2D / HUD | `100` | `1u << 31` | `None` | Fixed `OrthoHeight = 720f`, `uiW = 720f * aspect` |
+| **`SensorHub` Common Overlay** | **`110`** | **`1u << 29`** | `None` | **RESERVED FOR HUB** (ESC menu, Settings, Calibration, Feedback, Back to Hub) |
+| **`ProfilerOverlay`** | **`1000`** | **`1u << 30`** | `None` | **RESERVED FOR ENGINE** (`F1` toggle, `TopRight` `480 x 236`) |
+
+- NEVER render game sprites, meshes, particles, or SDF text on `LayerMask = 1u << 29` or
+  `1u << 30`, and NEVER create a game camera with `DepthOrder >= 110`.
+- Keep interactive game HUD widgets clear of the `TopRight` `ProfilerOverlay` zone (`480 x
+  236`) and the Hub's persistent corner menu button zone (check `hub/` or template safe-area
+  margins — keep `TopLeft` `140 x 64` and `TopRight` `140 x 64` free of clickable game
+  targets).
+
+### 2. Respecting `host.RuntimeFlags` / `input.RuntimeFlags`
+
+- **`IsOverlayOpen` (`OverlayOpen != 0`):** When true (Hub ESC menu, Settings, WallPulse
+  Calibration, or Send Feedback is visible), **freeze gameplay simulation** (do NOT advance
+  round timers, physics, AI, or spawn waves, and ignore all `WallHitInput`s). Continue
+  rendering the frozen scene cleanly underneath the Hub's `DepthOrder 110` modal.
+- **`IsSoundEnabled` & `MasterVolume`:** Honor `host.RuntimeFlags.IsSoundEnabled` and
+  `host.RuntimeFlags.MasterVolume` on every audio playback call (and mute/duck active game
+  loops when `IsSoundEnabled` flips to false).
+- **`IsKindergartenMode` & `IsReducedMotion`:** Honor `input.RuntimeFlags.IsKindergartenMode`
+  (automatically engage lower-75% spawns + generous hitbox scaling alongside any in-game
+  toggle) and `IsReducedMotion` (suppress camera trauma and strong flashes).
+- **`IsDebugOverlayEnabled`:** When true, games may draw optional lightweight hitbox/safe-zone
+  debug outlines on the game HUD layer (`1u << 31`) to aid on-wall tuning.
+- **`IsMouseTestEnabled` & `LidarStatus`:** Managed by `SensorHub` (converts left-clicks to
+  `WallHitInput` with `Source = Mouse`); games need no special handling.
+
+### 3. Strictly Forbidden Duplication
+
+NEVER implement any of the following inside a game plugin — `SensorHub` provides them once
+for all games:
+- OS cursor visibility toggles (`SetCursorVisible` / `SetMouseLock`)
+- Display / projector selection or `F11` fullscreen management
+- WallPulse LiDAR COM port scanning, calibration wizard, background capture, or 3x3 crosshair
+  calibration overlay
+- "Send Feedback" modal / HTTP submission UI
+- "Back to Hub" / "Exit Application" / master volume settings screens (keep in-game controls
+  focused strictly on the game's own modes, Kindergarten/difficulty toggle, and Play Again)
+
+---
+
+## Mandatory Debug & "Bug It Later" Hooks
+
+Every sensor game MUST ship complete diagnostic and replayability hooks so any bug reported
+from a real school wall can be reproduced locally in milliseconds without a physical RPLIDAR:
+
+1. **Pure Deterministic `src/Simulation/` + Standalone `tests/SimTests/SimTests.csproj`:**
+   - `tests/SimTests/SimTests.csproj` compiles ONLY `tests/SimTests/*.cs` +
+     `src/Simulation/**/*.cs` (plus pure data/wall types from `SensorGame.Sdk`) with ZERO
+     `View`, ZERO `SDL3`, ZERO GPU, and ZERO `System.IO.Ports`. Supports both `dotnet test`
+     and `dotnet run`.
+   - Must verify:
+     1. Every gameplay rule (hit detection, hitbox boundary edges, multi-hit same-tick order,
+        scoring/combos, mode switches, Kindergarten lower-75% bounds, timer end,
+        win/lose/restart, AND `input.RuntimeFlags.IsOverlayOpen` freeze).
+     2. Bit-exact determinism: two independent seeded runs fed the same `WallHitInput` stream
+        produce identical `ComputeStateHash(in sim)`.
+     3. Zero GC allocations: `GC.GetAllocatedBytesForCurrentThread() == 0` across the hot
+        `StepFixed` loop.
+     4. Zero native leaks: `NativeMemoryTracker.LiveBytes == 0` after `Dispose()`.
+2. **Zero-Reflection `TryGetMetric(ReadOnlySpan<char> field, out double value)`:**
+   - Must expose at minimum: `sim:tick`, `sim:score`, `sim:mode`, `sim:phase`,
+     `sim:time_remaining`, `sim:hits_total`, `sim:hits`, `sim:misses`, `sim:active_targets`,
+     plus game-specific counters needed by `playtest/round.json` assertions (accepting both
+     `sim:<name>` and `<name>`).
+3. **Zero-GC `WriteDiagnostics(Span<char> destination)` (Feedback Integration):**
+   - Uses `DiagnosticsWriter`, `Utf8DiagnosticsWriter`, or `DiagnosticsFormatter` (from
+     `SensorGame.Sdk.Debug`) or `Span<char>.TryWrite` — **0 GC bytes**, no interpolated
+     `string` allocations, no personal PII.
+   - Must emit a concise, reproducible snapshot containing:
+     - Game `id` & `version`
+     - Active RNG `seed`, `tick`, `mode`, `phase`, `time_remaining`, `score`
+     - Active entity / target / pool counts
+     - Last `N` (e.g. 8–16) `WallHitInput` entries from a fixed unmanaged ring buffer
+       (`WallHitBuffer`, storing `tick, u, v, source`)
+   - When a teacher or technician clicks **Send Feedback** in `SensorHub`, the Hub attaches
+     this `WriteDiagnostics` output alongside recent `LogSystem` lines to the Feedback ID so
+     the exact failing throw sequence can be replayed in `playtest/round.json`!
+4. **Selective High-Signal `LogSystem` Logging:**
+   - Use `host.LogInfo` / `host.LogWarn` / `host.LogError` (wrapping `host.Log`) on lifecycle
+     transitions: plugin `Initialize`, asset bundle load, round start (including RNG seed &
+     mode), round end (final score), mode change, asset/config fallbacks, and `Shutdown`.
+   - NEVER spam `LogSystem.Info` inside `StepFixed` or on every frame/wall hit.
+5. **Deterministic `playtest/round.json` (`SensorHub --headless --playtest-game games/<slug>`):**
+   - Uses `SensorGame.Sdk.Debug.PlaytestScriptData` / `PlaytestScriptSystem` schema (`gameId`,
+     `seed`, `steps[]`) supporting `wait_ticks` (alias `step`), `wall_hit` (`u`, `v`,
+     `source`), `key_press` (alias `key_tap`), `key_down`/`key_up`, `mouse_move`/`mouse_down`/
+     `mouse_up`, `gamepad_down`/`gamepad_up`/`gamepad_axis`, `screenshot`, `assert_metric`
+     (alias `expect`), and `print`.
+   - Must exercise the full happy path: start/mode selection via `wall_hit`, landing hits,
+     missing a shot, capturing screenshot pairs 2 frames apart across a hit and a major
+     clear/explosion, reaching round end, asserting `sim:*` and `engine:*` metrics, and
+     restarting cleanly.
+6. **Zero-Leak `Shutdown(in SensorGameHostContext host)` Cleanup:**
+   - Bring Engine's `AssetSystem.UnloadByBundle` frees Meshes, Textures, Materials, Fonts,
+     glTFs, SpriteRegions, Animations, and Rig2D instances — **it does NOT auto-unload
+     `AudioSystem` clips/voices or custom `ShaderHandle`s.**
+   - Track every game-owned `AudioClipHandle`, `AudioVoiceHandle`, `AudioStreamHandle`, and
+     custom `ShaderHandle` in `GameViewState` and explicitly stop/unload ALL of them inside
+     `Shutdown` before returning to `SensorHub`. Verify 0-byte native leak delta across
+     repeated load -> play -> shutdown cycles!
+
+---
+
+## Layout
+
+```
+D:\personal\games\sensor-games\
+  SensorGames.sln                        Root solution (SensorGame.Sdk, SensorHub, template, games/*)
+  Directory.Build.props                  net10.0, AllowUnsafeBlocks, TreatWarningsAsErrors, imports .bring-sdk.props
+  .bring-sdk.props                       Gitignored; generated by scripts/get_sdk.ps1 -> ~/.bring/sdk/v0.26.0
+  scripts/
+    get_sdk.ps1                          Fetches Bring Engine SDK (v0.26.0+) & writes .bring-sdk.props
+    build_hub.ps1                        Builds & publishes self-contained single-file SensorHub into dist/hub/
+    export_game.ps1                      Builds plugin DLL, verifies 0 loose textures, zips to dist/games/ & updates catalog/manifest.json
+    publish_game.ps1                     Runs export + SimTests, emits SHA256SUMS.txt & publishes GitHub Release game-<slug>-v<ver>
+  sdk/SensorGame.Sdk/                    Shared plugin contract, WallPulse calibration/detector, diagnostics & playtest schema
+  hub/SensorHub/                         Single-exe Bring Engine Hub host (owns COM3 RPLIDAR, overlay, catalog, Feedback)
+  catalog/
+    manifest.json                        Published game catalog (id, name, version, description, minHubVersion, author, tags, entryType, entryDll, expectedDllBytes, bundleFiles, sha256, sizeBytes, downloadUrl, thumbnailUrl, publishedAt)
+    thumbnails/                          Exported catalog card thumbnails (<slug>.png)
+  template/sensor-game-template/         Canonical starter template copied for every new game
+  games/<slug>/                          <-- YOUR GAME LIVES HERE (never `git init` inside games/<slug>/)
+    <GameName>.csproj                    Library DLL; <Private>false</Private> + <ExcludeAssets>runtime</ExcludeAssets> + <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <GameName>.bproj                     Optional BringEditor project manifest (not required in template scaffold; add if editing in BringEditor)
+    game.json                            SensorGameManifest (id, name, version, entryType, minHubVersion, author, tags, thumbnail)
+    thumbnail.png                        480x270 (16:9) Hub catalog card image at game root (copied to catalog/thumbnails/<slug>.png; NEVER packed into game zip)
+    raw_assets/                          REQUIRED source media root (NEVER shipped in export zip; export_game.ps1 auto-packs every non-`meta`, non-`_` subdir):
+      main/                              .png/.jpg/.glb/.rig2d.json/.ttf + pack.json (9-slice borders & standalone overrides)
+    assets/                              REQUIRED authored runtime content (100% BringEditor-editable; ZERO loose PNG/JPGs; shipped):
+      scenes/                            *.blevel.json (static stage, lights, cameras, markers grouped under identity Empty parents)
+      ui/                                *.ui.json (title/mode select, round HUD, scoreboard — NO duplicated Hub settings/feedback)
+      looks/                             *.look.json (high-contrast projector lighting & Post-FX presets)
+      vfx/                               *.vfx.json (impact ripples, target bursts, celebration presets)
+      shaders/                           custom *.hlsl shaders (optional; remember explicit unload in Shutdown!)
+      audio/                             *.wav / *.ogg SFX & music (explicitly unloaded in Shutdown!)
+      tuning.json                        All gameplay numbers, hitbox sizes, round timers & juice rows (never hardcoded in C#)
+    bundles/                             Compiled compressed *.bpack bundles emitted by BringPacker (shipped alongside assets/):
+      main.bpack                         BC1/BC3 atlases + Brotli/LZ4 models (canonical <bundle-rel-no-ext> keys)
+    src/
+      Simulation/                        ZERO SDL3/GPU/View/SerialPort! <Game>Tuning.cs, <Game>SimState.cs, <Game>SimSystems.cs
+      View/                              <GameName>Plugin.cs (ISensorGamePlugin), <Game>ConfigLoader.cs, <Game>Assets.cs, <Game>ViewState.cs, <Game>ViewSystems.cs
+    tests/SimTests/
+      SimTests.csproj                    Compiles ONLY tests/SimTests/*.cs + src/Simulation/**/*.cs (zero View!; xUnit + dotnet run)
+      <GameName>SimTests.cs              Rules, overlay pause, Kindergarten bounds, ComputeStateHash determinism, 0-GC, 0-leak audits
+    playtest/
+      round.json                         Deterministic wall_hit (u, v) round script with assert_metric & screenshots
+    build/                               Local verification screenshots; ignored by git
+    README.md  PLAN.md  CREDITS.md
+```
+
+- **Authoring-First Hybrid Scene Rule (`$sdk/docs/agents/29-authoring-data-and-bring-editor.md`):**
+  Author every static stage, backdrop, lighting mood, VFX preset, and UI shell under
+  `assets/{scenes,ui,looks,vfx}/` and load via `LevelDataSystem`, `UiLayoutSystem`,
+  `LookDataSystem`, and `VfxDataSystem`. When editing scenes in `BringEditor`, add an
+  optional `<GameName>.bproj` setting `startup_scene` to the primary `.blevel.json`.
+- **Group `.blevel.json` `"objects"` Under Shared `"kind": "Empty"` Parents:**
+  Collect same/similar objects under identity-transform (`position: [0,0,0]`,
+  `rotationEulerDeg: [0,0,0]`, `scale: [1,1,1]`) `"kind": "Empty"` parent containers using
+  0-based `"parentIndex"` (`-1` = root; parent listed before children; e.g. `Environment`,
+  `Props`, `Characters`, `VFX`, `Lighting`, `Cameras`, `WorldText`), keeping `"colliders"`
+  and `"markers"` in their top-level arrays.
+- Put every gameplay number (hitbox sizes, speeds, wave cadence, round duration, scoring,
+  juice curves/counts) in `assets/tuning.json`, never in hardcoded C# literals.
+
+---
+
+## Bring Engine SDK & Docs Reference
+
+Never write Bring Engine or `SensorGame.Sdk` API calls or struct field names from memory:
+grep `$sdk/src/BringEngine/`, `$sdk/docs/agents/`, and `sdk/SensorGame.Sdk/` first.
+
+```powershell
+$sdk = powershell -NoProfile -File "D:\personal\games\sensor-games\scripts\get_sdk.ps1"
+```
+
+Read in this order before writing `PLAN.md` or game code:
+
+| File | What for |
+|---|---|
+| `sdk/SensorGame.Sdk/**/*.cs` | Exact `ISensorGamePlugin`, `SensorGameManifest`, `SensorGameHostContext`, `SensorGameFrameInput`, `HubRuntimeFlags`, `WallCalibration`, `WallHitInput`, `LidarSerialSystem`, `WallHitDetectorSystem`, `DiagnosticsFormatter`/`DiagnosticsWriter`/`Utf8DiagnosticsWriter`, `PlaytestScriptData`/`PlaytestScriptSystem` contracts |
+| `template/sensor-game-template/` | Working reference plugin skeleton, `.csproj` `<Private>false</Private>` wiring, `game.json`, `SimTests`, and `playtest/round.json` |
+| `$sdk/AGENTS.md` | Non-negotiable engine rules: Zero-OOP, Desktop CoreCLR `.NET 10`, native allocators, Sim/View split, 2-thread pipeline, Two-Zone async, logging, batching |
+| `$sdk/src/ShowcaseGame/AGENT_README.md` | Canonical Bring Engine game blueprint & golden checklist |
+| `$sdk/docs/agents/01-memory-and-allocators.md` | `EngineAllocators`, `LinearArena`, `NativeSparseSet`, `NativeHashMap`, `FixedString*`, `NativeMemoryTracker` |
+| `$sdk/docs/agents/02-deterministic-math-and-data.md` | `Fix32`/`Fix64`/`FixVec2`/`FixVec3`, `DetMath`, `DetRng`, generational handles |
+| `$sdk/docs/agents/03-ecs-world-and-systems.md` | `EntityTable`, `TransformTable`, `InputState`, custom SoA tables |
+| `$sdk/docs/agents/04-scenes-and-asset-bundles.md` | Ref-counted `BundleManager` & `SceneManager` (`Single` vs `Additive`) |
+| `$sdk/docs/agents/05-gltf-and-3d-rendering.md` | `GltfLoader`, `GlbBuilder`, instanced PBR batching, directional shadows |
+| `$sdk/docs/agents/06-2d-sprites-in-3d-and-batching.md` | `SpriteData`, GPU batching rules, custom HLSL (`SDL_shadercross`) |
+| `$sdk/docs/agents/07-text-fonts-and-text-effects.md` | `SdfFontLoader`, static `TextAnimFlags.None` world & HUD text |
+| `$sdk/docs/agents/08-tweening-and-animation.md` | `TweenSystem` (`OutCubic`/`InOutSine`), skeletal & sprite flipbook animation |
+| `$sdk/docs/agents/09-particles-and-shaders.md` | SoA `ParticleSystem` v2, bursts, flipbooks, `.vfx.json` compound presets |
+| `$sdk/docs/agents/10-camera-and-headless-testing.md` | Multi-camera `DepthOrder`/`LayerMask`, `AddTrauma`, headless determinism |
+| `$sdk/docs/agents/11-vsync-fps-cap-and-profiling.md` | Borderless fullscreen, 2-thread pipeline, VSync/60 FPS, `ProfilerOverlay` |
+| `$sdk/docs/agents/12-multithreading-and-jobs.md` | `JobSystem` (`ParallelFor`, async DAGs, cancel, worker scratch, when NOT to parallelize) |
+| `$sdk/docs/agents/13-asset-compression-atlases-and-9slice.md` | BC1/BC3 compression, `.bpack`, default atlasing, `BringPacker`, 9-slice UI |
+| `$sdk/docs/agents/17-logging.md` | Zero-GC `LogSystem`, selective high-signal lifecycle logging |
+| `$sdk/docs/agents/19-audio.md` | Zero-GC `AudioSystem` (WAV/`.bpack`, buses, pitch/pan/loop, explicit clip/voice cleanup) |
+| `$sdk/docs/agents/20-2d-skeletal-rigging.md` | Zero-GC `Rig2D` skeletal & deformable 2D animation + `BringRig2D` (pair with `text-to-2d-rig`) |
+| `$sdk/docs/agents/21-2d-hd-art-pipeline.md` | Style-locked HD hand-drawn 2D art pipeline (pair with `bring-2d-art`) |
+| `$sdk/docs/agents/24-unicode-and-rich-text.md` | Unicode dynamic SDF fonts (important for Turkish / localized classroom UI!), `MeasureText` |
+| `$sdk/docs/agents/25-ui-layout-and-widgets.md` | `UiSystem` Flexbox-lite layout, `.ui.json`, scissor clipping, sprite-before-text camera layering |
+| `$sdk/docs/agents/26-collision-and-spatial-queries.md` | Deterministic `Fix32` 2D/3D collision shapes, MTV/SAT, raycasts, BVH |
+| `$sdk/docs/agents/27-pbr-maps-postfx-and-audio-streaming.md` | HDR Bloom/Tone-Mapping Post-FX, OGG streaming (`AudioStreamHandle`) |
+| `$sdk/docs/agents/28-safe-handles-and-cold-content.md` | Pointer-free View patterns, handle-safe setters/tweens, `ContentTable<T>`/`StringTable` |
+| `$sdk/docs/agents/29-authoring-data-and-bring-editor.md` | 3-folder layout, `.bproj`, `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json`, canonical keys |
+| `$sdk/docs/agents/30-multitouch-tuio-and-displays.md` | Multi-touch & multi-display projector context |
+| `$sdk/docs/agents/31-html-ui-import-and-shaders.md` | `BringUiImport` & built-in UI shaders (`ui_rounded_panel`, `ui_sheen`, `ui_radial_fill`, `ui_gradient`) |
+
+**Engine & Hub Changes Rule:** Do NOT patch files under `$sdk`, copy engine sources into a
+game, or silently hack around a bug in `BringEngine` or `SensorHub`. First use what exists;
+if `BringEngine` or `SensorGame.Sdk` has a genuine defect or missing capability, stop and
+report/fix it cleanly in its proper repo/layer (never mixed into a game feature commit).
+
+---
+
+## Gameplay Separate from View, 2-Thread Pipeline, Performance & Memory
+
+All core Bring Engine architecture guarantees are **binding**:
+
+- **Strict Sim/View Split:**
+  - `src/Simulation/`: pure unmanaged structs + `static unsafe` systems (`Fix32`/`FixVec2`/
+    `FixVec3`, `DetMath`, `DetRng`, `LinearArena`, `NativeSparseSet<T>`). ZERO `SDL3`, ZERO
+    `BringEngine.Rendering`, ZERO `View`, ZERO `System.IO.Ports`, ZERO `Random.Shared` /
+    `DateTime.Now` / `MathF`.
+  - `src/View/`: reads `GameSimState` and drains `sim.Events`; never mutates gameplay truth
+    (score, HP, target state, timers, win/lose).
+- **2-Thread Pipeline Safety:**
+  - `StepFixed`, `ViewSync`, and `ExtractRender` run on the **Logic Thread** while the Main/
+    Render Thread submits frames and polls SDL3/LiDAR.
+  - NEVER call SDL3 or GPU APIs from `StepFixed` / `ViewSync` / `ExtractRender`.
+  - NEVER load/unload scenes or bundles mid-`ViewSync`; set a byte flag and transition only
+    at the Main-Thread quiescent barrier (`FlushBeforeSceneTransition`) via Hub/plugin hooks.
+  - Use `JobSystem.ParallelFor` ONLY when profiling proves a heavy independent SoA loop
+    (`>= 500–1000` items or `> 0.5 ms`), using disjoint writes, per-item `DetRng`, and
+    `JobSystem.GetWorkerScratch`; cancel + `Complete` before arena reset or `Shutdown`.
+- **Zero-GC Hot Loops & Explicit Native Arenas:**
+  - Allocate all gameplay/view tables upfront in `GameAllocators` (`Persistent` / `Level` /
+    `Frame`) and per-scene/per-bundle `LinearArena`s.
+  - Call `gameAlloc.BeginFrame()` per tick and `gameAlloc.ResetLevel()` cleanly between rounds
+    after clearing handles/pointers into it.
+  - **0 bytes GC allocated** in `StepFixed` and `ViewSync`: no `new` objects, no boxing, no
+    LINQ, no lambdas, no `$"..."` string interpolation! Format HUD numbers with
+    `stackalloc char[128]` + `Span<char>.TryWrite(...)` + `FixedString256.From(...)`.
+  - Resolve `AssetSystem.Find*` handles ONCE in `Initialize` / `OnLoad` and cache them in
+    `GameViewState` — NEVER call `AssetSystem.Find*` inside `ViewSync`.
+- **Draw Calls & Set Passes (`DRAWS` / `SETPASS`):**
+  - Minimize `SETPASS` first (shared materials, shaders, BC1/BC3 sprite atlas, single SDF
+    font), then `DRAWS` (instanced `.glb` meshes, 9-slice `DefaultUiSlicedPanel` UI panels on
+    the shared atlas, shared particle atlas/blend mode).
+  - Assign strictly distinct `OrderInLayer` values to overlapping 2D/UI sprites to avoid
+    sort flicker.
+  - Respect `SensorHub`'s VSync ON + 60 FPS cap defaults and built-in `ProfilerOverlay`
+    (`F1`/`F2`/`F3`/`F11`); NEVER draw a duplicate hand-written FPS counter.
+
+---
+
+## Juice (Interactive-Wall Tuned, Smooth & Restrained)
+
+A wall game feels magical when throwing a soft ball produces **crisp, instantaneous,
+unmistakable tactile feedback** — while remaining smooth, clean, and easy to read on a 3m
+projected classroom wall:
+
+- **Nothing pops in or out:** Spawning targets, breaking props, collected bonuses, and ending
+  rounds transition smoothly over `0.12–0.35 s` without freezing player input.
+- **Immediate impact-point response:** Every `WallHitInput` spawns an instant local ripple /
+  flash / puff at `(canvasX, canvasY)` (distinct visual/audio cues for hit vs. miss vs.
+  hazard).
+- **Smooth, restrained, event-proportional channels:**
+  - *Motion:* Smooth `TweenSystem` curves (`EaseType.OutCubic`, `EaseType.InOutSine`,
+    `EaseType.OutQuad`) and clean scale/recoil punches (`1.06x–1.18x`) over chaotic elastic
+    jitter unless cartoon squash-and-stretch is explicitly requested.
+  - *Flash / Tint:* Short high-contrast flash (`TweenSystem.SpriteColor` or material tint)
+    visible from 3m away on a projector.
+  - *Particles:* Crisp `8–16` particle bursts for standard hits via `ParticleSystem.Burst`,
+    reserving larger bursts (`24–48`) for major chain explosions, boss hits, or round victory.
+  - *Camera trauma:* Keep wall-projection camera shake **extra restrained** (`0.10f–0.20f`
+    brief trauma on major explosions/hazards ONLY — never on routine ball hits, because
+    shaking a 3m projected wall constantly disorients kids aiming their next throw!).
+  - *Audio:* Built-in `AudioSystem` (`PlayOneShot` with subtle pitch variation on
+    `AudioBus.Sfx`/`AudioBus.Ui`, `PlayLoop` on `AudioBus.Music`), strictly obeying
+    `host.RuntimeFlags.IsSoundEnabled` and `host.RuntimeFlags.MasterVolume`, with all handles
+    explicitly released in `Shutdown`.
+- **Static text by default (binding rule):** Keep scores, timers, prompts, buttons, and
+  floating score popups **static (`TextAnimFlags.None`)** — NO `Wave`, `Rainbow`, `Bounce`,
+  `Shake`, `ScalePop`, `GlowPulse`, or text tweens unless the user's description explicitly
+  asks for animated text. Floating score numbers use static `TextAnimFlags.None` with a clean
+  smooth upward drift + fade.
+- **View-only, data-driven:** `Simulation/` updates truth immediately and emits `SimEvent`;
+  `View/` drains `sim.Events` using a tuning table from `assets/tuning.json`. Pre-allocate all
+  pooled impact ripples, floating-text slots, and particle emitters at load time.
+
+---
+
+## Assets & Packing (Zero Loose Textures)
+
+Retain ALL `bring-game` art quality and compression standards:
+
+- **AI-Generated HD Hand-Drawn 2D Art (`bring-2d-art`):**
+  - For polished 2D interactive-wall games (vibrant classrooms, castles, underwater/space
+    arenas, props, targets, 9-slice UI buttons, HUD icons, VFX flipbooks), follow the global
+    **`bring-2d-art`** skill (`C:\Users\braty\.gemini\config\skills\bring-2d-art\SKILL.md`).
+  - Lock ONE per-game `_art_workspace/art_bible.json` + Visual Style Anchors FIRST so all
+    targets, backdrops, UI panels, and icons stay 100% cohesive and high-contrast for ceiling
+    projection. Keep `_art_workspace/` outside `assets/` and exported zips (ignored by git).
+  - Run `qa_board.py` side-by-side consistency inspection, emit `pack.json`, and compile via
+    `BringPacker` into `bundles/<bundle>.bpack`.
+- **AI-Generated HD 2D Rigged Characters (`Rig2D` + `text-to-2d-rig`):**
+  - For reactive giant wall characters (sleeping dragon, hungry monster, cartoon knights,
+    bosses), follow **`text-to-2d-rig`** (`$sdk/docs/agents/20-2d-skeletal-rigging.md`),
+    passing the game's `art_bible.json` + character style anchor so rigged characters match
+    the environment 100%. Place cleaned `parts/` + `<slug>.rig2d.json` under
+    `raw_assets/<bundle>/` so `BringPacker` compiles them into `bundles/<bundle>.bpack`.
+- **CC0 External Packs & Audio:**
+  - Prefer CC0 sources (`TMHSDigital/Free-Game-Dev-Assets`, Quaternius, KayKit, Poly Haven,
+    ambientCG, Kenney, SFXMint, Ninja Adventure; see `bring-game/free-game-assets.md` for the
+    extended catalog). Verify every license on the source page; NEVER use NC (non-commercial)
+    assets; NEVER redistribute raw Sonniss files in a public repo.
+  - Record EVERY asset (including CC0 and AI-generated art) in `games/<slug>/CREDITS.md`
+    (asset name, source URL or generation pipeline/style, license, author).
+  - If external downloads fail, generate procedural `.glb` meshes via `GlbBuilder` and pack
+    procedural sprites via `AtlasPacker` / `BringPacker` (still BC1/BC3 `.bpack`, zero loose
+    textures) and note it in the final report.
+- **Canonical Packing & Zero Loose Textures:**
+  - Put raw `.png`/`.jpg`/`.glb`/`.rig2d.json`/`.ttf` + `pack.json` in `raw_assets/<bundle>/`.
+  - Compile with `BringPacker`:
+    ```powershell
+    dotnet run --project "$sdk/tools/BringPacker/BringPacker.csproj" -c Release -- `
+      --input "games/<slug>/raw_assets/main" `
+      --output "games/<slug>/bundles/main.bpack" `
+      --compression brotli
+    ```
+  - Address packed entries via canonical `<bundle-rel-no-ext>` keys (`FindSpriteRegion` for
+    default atlased sprites, `FindTexture` ONLY for explicit `"atlas": false` standalone
+    textures, `FindGltf`, `FindFont`, `Rig2DSystem.FindAsset`).
+  - Place the Hub catalog card thumbnail (`480x270` or 16:9 crisp bright game art showing the
+    title/action) at `games/<slug>/thumbnail.png` (matching `"thumbnail": "thumbnail.png"` in
+    `game.json`; `scripts/export_game.ps1` also accepts `raw_assets/meta/thumbnail.png` and
+    copies it to `catalog/thumbnails/<slug>.png`) — NEVER leave loose `.png`/`.jpg`/`.jpeg`/
+    `.bmp`/`.tga` files inside `games/<slug>/assets/`, `bundles/`, or `dist/games/<slug>-v<ver>.zip`!
+
+---
+
+## Build, Verify, Export & Publish to `SensorHub` Catalog
+
+All commands run from `D:\personal\games\sensor-games`:
+
+```powershell
+# 1. Resolve Bring Engine SDK (v0.26.0+) and write .bring-sdk.props
+$sdk = powershell -NoProfile -ExecutionPolicy Bypass -File scripts/get_sdk.ps1
+
+# 2. Register the new game & its SimTests in SensorGames.sln (once on scaffold)
+dotnet sln SensorGames.sln add "games/<slug>/<GameName>.csproj" "games/<slug>/tests/SimTests/SimTests.csproj"
+
+# 3. Pack raw_assets/<bundle>/ -> bundles/<bundle>.bpack (BC1/BC3 atlases + compressed GLB/Rig2D)
+dotnet run --project "$sdk/tools/BringPacker/BringPacker.csproj" -c Release -- `
+  --input "games/<slug>/raw_assets/main" `
+  --output "games/<slug>/bundles/main.bpack" `
+  --compression brotli
+
+# 4. Run SimTests (pure Simulation: rules, IsOverlayOpen pause, Kindergarten bounds, determinism hash, 0 GC, 0 leaks)
+dotnet test "games/<slug>/tests/SimTests/SimTests.csproj" -c Release
+
+# 5. Build the plugin DLL cleanly (0 warnings; <Private>false</Private> + <ExcludeAssets>runtime</ExcludeAssets>)
+dotnet build "games/<slug>/<GameName>.csproj" -c Release
+
+# 6. Export game package: auto-packs non-meta/non-_ raw_assets/*, verifies ZERO loose textures,
+#    builds dist/games/<slug>-v<ver>.zip + dist/games/<slug>-v<ver>.sha256, copies thumbnail,
+#    and updates catalog/manifest.json
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game <slug>
+
+# 7. Verify inside SensorHub (headless playtest + windowed real-GPU screenshot playtest)
+dotnet run --project hub/SensorHub/SensorHub.csproj -c Release -- --headless --playtest-game "games/<slug>"
+dotnet run --project hub/SensorHub/SensorHub.csproj -c Release -- --playtest-game "games/<slug>"
+# (Or capture live frames directly: --launch-game "games/<slug>" --windowed --frames 30 --screenshot "games/<slug>/build/shot.png")
+
+# 8. Publish to bratyxd/sensor-games (GitHub Release tag game-<slug>-v<ver> + SHA256SUMS.txt + catalog)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game <slug> -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game <slug>
+```
+
+### Verification Checklist Before Publish
+
+- **Headless playtest (`--headless --playtest-game games/<slug>`):** Exits 0, passes every
+  `sim:*` assertion, prints `Native leaks: 0 bytes (0 blocks)`, and produces no `LinearArena
+  overflow`. Also verify extracting `dist/games/<slug>-v<ver>.zip` into a clean temp folder
+  and running `--headless --playtest-game <extracted-dir>` passes with zero extra host DLLs.
+- **Windowed playtest (`--playtest-game games/<slug>` or `--launch-game games/<slug> --windowed --frames N --screenshot <png>`):**
+  Exits 0, logs real `FPS`, `DRAWS`, `SETPASS`, `PASSES`, and `Native leaks: 0 bytes (0
+  blocks)`. **Open and visually inspect every captured PNG** (title/mode select, active
+  gameplay, 2-frame hit feedback pair, major event/clear pair, round summary).
+- **Local Hub Interactive Check:** Launch `SensorHub` (or published `dist/hub/SensorHub-v<ver>-win-x64/SensorHub.exe` built via `scripts/build_hub.ps1`), confirm `<slug>` renders in
+  the game catalog with its thumbnail, launch the game, fire hits (Mouse Test Click or LiDAR),
+  open the Hub ESC overlay (`--open-settings` / `ESC` — verify gameplay pauses & ignores hits),
+  close overlay, return to Hub, and relaunch the game (confirm clean reset and 0 native leaks).
+- **Catalog Export Sanity:** Confirm `catalog/manifest.json` contains the updated `<slug>`
+  entry (`id`, `name`, `version`, `description`, `minHubVersion`, `author`, `tags`,
+  `entryType`, `entryDll`, `expectedDllBytes`, `bundleFiles`, `sha256`, `sizeBytes`,
+  `downloadUrl`, `thumbnailUrl`, `publishedAt`) and `dist/games/<slug>-v<ver>.zip` contains
+  ONLY `game.json`, `<GameName>.dll`, `assets/**` (zero loose textures), and
+  `bundles/**/*.bpack`.
+- If a real display/GPU is unavailable on the current machine, state explicitly what could not
+  be visually rendered instead of claiming it passed.
+
+---
+
+## Git Discipline
+
+The single git repository is `D:\personal\games\sensor-games`. NEVER run `git init` inside
+`games/<slug>/`.
+
+- Commit one working feature at a time using scoped imperative subjects:
+  `feat(<slug>): scaffold plugin and sim state`, `sim(<slug>): add multi-hit target collision`,
+  `view(<slug>): add impact ripples and audio feedback`, `assets(<slug>): pack hd wall art`,
+  `playtest(<slug>): add deterministic wall-hit round`, `catalog(<slug>): export v0.1.0`.
+- `git add` specific paths only — NEVER `git add -A` or `git add .` (avoid accidentally
+  staging `.bring-sdk.props`, `_art_workspace/`, `build/` screenshots, or temporary zips).
+- Never commit broken builds or warnings; `dotnet test games/<slug>/tests/SimTests/SimTests.csproj`
+  and `SensorHub --headless --playtest-game games/<slug>` must pass before every commit.
+- Confirm zero personal emails or secrets exist in staged files before committing or pushing.
+
+---
+
+## Common Mistakes
+
+| Mistake | Fix |
+|---|---|
+| Creating a standalone `.exe` under `bring-games\` or running `git init` inside `games/<slug>/` | Always scaffold inside `D:\personal\games\sensor-games\games\<slug>\` from `template/sensor-game-template/` and commit in the root repo |
+| Forgetting `<Private>false</Private>` on `BringEngine` / `SensorGame.Sdk` in `<GameName>.csproj` | Keep `<Private>false</Private>` so the plugin DLL is tiny (~50–500 KB) and shares host types cleanly inside `SensorHub`'s `AssemblyLoadContext` |
+| Opening a COM port (`SerialPort`) or reading `lidar_calibration.json` inside a game plugin | `SensorHub` exclusively owns RPLIDAR & WallPulse calibration; consume `WallHitInput` in `StepFixed` only |
+| Assuming only 1 `WallHitInput` occurs per tick | Iterate the entire `ReadOnlySpan<WallHitInput>` every `StepFixed` tick so 2–6 simultaneous ball throws all register |
+| Tiny targets, hover states, drag gestures, or keyboard-only controls | Design for 8–10 cm sponge balls thrown from 2m: hitboxes `>= 14–20 cm` physical diameter, discrete point impacts only, lower-75% reachable buttons, zero cursor reliance |
+| Relying on `UiSystem` directly to receive `WallHitInput` clicks | `UiSystem.BeginFrame` reads Mouse/Keyboard/Gamepad only; hit-test `WallHitInput (u, v)` directly in `Simulation/` against matching button rects |
+| Placing interactive buttons in the top 20% of the wall or behind Hub/`ProfilerOverlay` corners | Keep required buttons & primary targets in `v ∈ [0.25, 0.94]` and leave `TopLeft` Hub button & `TopRight` `ProfilerOverlay` (`480 x 236`) clear |
+| Rendering game UI/sprites on `LayerMask = 1u << 29` or `1u << 30`, or `DepthOrder >= 110` | Keep Game 2D/HUD strictly on `DepthOrder = 100, LayerMask = 1u << 31`; `110 / 1u<<29` is reserved for `SensorHub` overlay and `1000 / 1u<<30` for `ProfilerOverlay` |
+| Advancing round timers or scoring hits while `input.RuntimeFlags.IsOverlayOpen` is true | Freeze simulation stepping and ignore `input.Hits` whenever `input.RuntimeFlags.IsOverlayOpen` is true (and check `host.RuntimeFlags` in `ViewSync`/`ExtractRender`) |
+| Duplicating cursor toggle, display picker, LiDAR calibration, or Send Feedback UI inside a game | Never duplicate Hub features; rely on `SensorHub`'s permanent overlay and honor `host.RuntimeFlags` |
+| Leaking `AudioSystem` clips/voices or custom `ShaderHandle`s on game exit | Explicitly stop/unload every game-owned audio clip/voice/stream and custom shader in `Shutdown(in SensorGameHostContext)` and verify 0-byte native leak delta across Hub switches |
+| Skipping `WriteDiagnostics` or allocating GC strings inside it | Implement zero-GC `WriteDiagnostics(Span<char>)` with game id/version, seed, tick, mode/phase, score, entity counts, and recent `WallHitInput`s (no PII!) |
+| Putting any personal email address or secret into game files, docs, or diagnostics | Strictly forbidden; use generic non-PII labels only |
+| Writing Bring Engine or `SensorGame.Sdk` APIs from memory | Grep `$sdk/src/BringEngine/`, `$sdk/docs/agents/`, and `sdk/SensorGame.Sdk/` first |
+| Using classes, `virtual`, interfaces, LINQ, or `$"..."` string interpolation in hot loops | Keep `ISensorGamePlugin` as the thin cold boundary only; use unmanaged structs, `static unsafe` systems, `stackalloc char[]` + `Span<char>.TryWrite`, and 0 GC in `StepFixed`/`ViewSync` |
+| Calling SDL3/GPU APIs from `StepFixed`/`ViewSync`/`ExtractRender` or `AssetSystem.Find*` per frame | Keep SDL3/GPU on Main Thread; resolve all asset handles once in `Initialize`/`OnLoad` and cache in `GameViewState` |
+| Putting gameplay rules in `src/View/` or using `Random.Shared`/`DateTime.Now`/`MathF` in sim | Keep all rules in `src/Simulation/` with `Fix32`/`DetMath`/`DetRng`, verified by `tests/SimTests/SimTests.csproj` |
+| Animating HUD/menu/world text or shaking the projected wall on every ball hit | Keep text strictly static (`TextAnimFlags.None`) unless requested; keep camera trauma rare and subtle (`0.10f–0.20f` on major impacts only) |
+| Missing impact feedback on misses | Always spawn an instant visual/audio micro-confirmation at `(canvasX, canvasY)` even on missed throws |
+| Shipping loose `.png`/`.jpg`/`.bmp`/`.tga` files inside `assets/` or `dist/games/<slug>-v<ver>.zip` | Keep source media in `raw_assets/<bundle>/` (and catalog thumbnail at `games/<slug>/thumbnail.png` or `raw_assets/meta/`), pack with `BringPacker` into `bundles/<bundle>.bpack`, and verify via `export_game.ps1` (`--verify-no-loose-textures`) |
+| Hardcoding static scenes/UI in C# or leaving `.blevel.json` `"objects"` flat | Author `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json` under `assets/` (adding optional `<GameName>.bproj` if editing in `BringEditor`), and group scene `"objects"` under identity `"kind": "Empty"` parents via `"parentIndex"` |
+| Skipping `export_game.ps1`, windowed `SensorHub --playtest-game`, or screenshot inspection | Always run the full Final Gate yourself, open every screenshot, and verify `DRAWS`/`SETPASS`, 0 leaks, and `catalog/manifest.json` before reporting done |

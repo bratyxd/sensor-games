@@ -1,0 +1,183 @@
+name: Publish Sensor Game
+
+on:
+  push:
+    tags:
+      - 'game-*-v*'
+  workflow_dispatch:
+    inputs:
+      game_slug:
+        description: 'Game folder slug under games/ (e.g. target-pop)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  export-and-release:
+    name: Export, Verify & Release Game
+    runs-on: windows-latest
+    outputs:
+      slug: ${{ steps.meta.outputs.slug }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Resolve Game Metadata & Tag
+        id: meta
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $slug = '${{ github.event.inputs.game_slug }}'.Trim()
+            if ($slug -notmatch '^[a-z0-9][a-z0-9_-]*$') {
+              throw "Invalid game_slug input: '$slug'."
+            }
+            $gameJson = "games/$slug/game.json"
+            if (-not (Test-Path $gameJson)) {
+              throw "Game manifest not found: '$gameJson'."
+            }
+            $m = (Get-Content $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
+            $version = ([string]$m.version).Trim()
+            $name = ([string]$m.name).Trim()
+            $tag = "game-$slug-v$version"
+          }
+          else {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -notmatch '^game-([a-z0-9][a-z0-9_-]*)-v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$') {
+              throw "Tag '$tag' does not match required format 'game-<slug>-v<version>'."
+            }
+            $slug = $Matches[1]
+            $tagVersion = $Matches[2]
+            $gameJson = "games/$slug/game.json"
+            if (-not (Test-Path $gameJson)) {
+              throw "Game manifest not found for tag '$tag': '$gameJson'."
+            }
+            $m = (Get-Content $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
+            $version = ([string]$m.version).Trim()
+            $name = ([string]$m.name).Trim()
+            if ($version -cne $tagVersion) {
+              throw "Tag version '$tagVersion' does not match $gameJson version '$version'."
+            }
+          }
+
+          Write-Host "Resolved slug=$slug name='$name' version=$version tag=$tag"
+          "slug=$slug" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache Bring Engine SDK v0.26.0
+        uses: actions/cache@v4
+        with:
+          path: ~/.bring/sdk/v0.26.0
+          key: bring-sdk-v0.26.0-${{ runner.os }}
+
+      - name: Fetch Bring Engine SDK v0.26.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/get_sdk.ps1 -Version v0.26.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Export Game Package & Update Catalog
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $owner, $repo = '${{ github.repository }}'.Split('/')
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 `
+            -Game '${{ steps.meta.outputs.slug }}' `
+            -RepoOwner $owner `
+            -RepoName $repo `
+            -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Game SimTests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $slug = '${{ steps.meta.outputs.slug }}'
+          $testsRoot = "games/$slug/tests"
+          $proj = Get-ChildItem -Path $testsRoot -Recurse -Filter '*SimTests*.csproj' -File | Select-Object -First 1
+          if (-not $proj) {
+            throw "SimTests project not found under '$testsRoot'."
+          }
+          $raw = Get-Content -LiteralPath $proj.FullName -Raw -Encoding UTF8
+          if ($raw -match 'Microsoft\.NET\.Test\.Sdk' -or $raw -match '<PackageReference\s+Include="xunit') {
+            dotnet test $proj.FullName -c Release --nologo --verbosity normal
+          }
+          else {
+            dotnet run --project $proj.FullName -c Release --nologo
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $slug = '${{ steps.meta.outputs.slug }}'
+          $version = '${{ steps.meta.outputs.version }}'
+          $name = '${{ steps.meta.outputs.name }}'
+          $tag = '${{ steps.meta.outputs.tag }}'
+
+          $zipName = "$slug-v$version.zip"
+          $zipPath = "dist/games/$zipName"
+          $shaPath = "dist/games/$slug-v$version.sha256"
+          $sha = (Get-Content -LiteralPath $shaPath -Raw -Encoding UTF8).Trim().ToLowerInvariant()
+
+          $stageDir = "dist/games/$slug-v$version-release"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          $shaSumsPath = Join-Path $stageDir 'SHA256SUMS.txt'
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($shaSumsPath, "$sha  $zipName`n", $utf8NoBom)
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag -R '${{ github.repository }}' 1>$null 2>$null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            & gh release upload $tag $zipPath $shaSumsPath -R '${{ github.repository }}' --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          else {
+            & gh release create $tag $zipPath $shaSumsPath `
+              -R '${{ github.repository }}' `
+              --title "$name v$version" `
+              --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Upload Updated Catalog Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-catalog
+          path: catalog/
+          if-no-files-found: error
+
+  deploy-pages:
+    name: Deploy Catalog to GitHub Pages
+    needs: export-and-release
+    uses: ./.github/workflows/pages-manifest.yml
+    with:
+      catalog_artifact: published-catalog
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

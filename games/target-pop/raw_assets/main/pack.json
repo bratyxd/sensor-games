@@ -1,0 +1,21 @@
+{
+  "compression": "brotli",
+  "atlas_compression": "auto",
+  "gltf_texture_compression": "auto",
+  "max_atlas_size": 2048,
+  "atlas_padding": 2,
+  "sprites": [
+    { "path": "bg_grid.png", "name": "bg_grid", "atlas": false, "wrap": true },
+    { "path": "target_coral.png", "name": "target_coral", "pivot": [0.5, 0.5] },
+    { "path": "target_cyan.png", "name": "target_cyan", "pivot": [0.5, 0.5] },
+    { "path": "target_gold.png", "name": "target_gold", "pivot": [0.5, 0.5] },
+    { "path": "splash_ring.png", "name": "splash_ring", "pivot": [0.5, 0.5] },
+    { "path": "miss_ripple.png", "name": "miss_ripple", "pivot": [0.5, 0.5] },
+    { "path": "impact_flash.png", "name": "impact_flash", "pivot": [0.5, 0.5] },
+    { "path": "spark_dot.png", "name": "spark_dot", "pivot": [0.5, 0.5] },
+    { "path": "panel_hud.png", "name": "panel_hud", "slice": [22, 22, 22, 22], "pivot": [0.5, 0.5] },
+    { "path": "button_play.png", "name": "button_play", "slice": [24, 24, 24, 24], "pivot": [0.5, 0.5] },
+    { "path": "wall_frame.png", "name": "wall_frame", "slice": [18, 18, 18, 18], "pivot": [0.5, 0.5] },
+    { "path": "icon_star.png", "name": "icon_star", "pivot": [0.5, 0.5] }
+  ]
+}
