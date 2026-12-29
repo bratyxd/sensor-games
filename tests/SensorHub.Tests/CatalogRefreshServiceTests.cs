@@ -280,6 +280,271 @@ public sealed class CatalogRefreshServiceTests : IDisposable
         Assert.False(File.Exists(catalogThumbPath + ".tmp"));
     }
 
+    [Fact]
+    public async Task Core1_EntryTypeAndThumbnailTraversal_RejectedStrictly()
+    {
+        string[] badEntryTypes =
+        {
+            "Game.Plugin, ..\\..\\evil",
+            "Game.Plugin, ../../evil",
+            "Game.Plugin, \\\\attacker\\share\\evil",
+            "Game.Plugin, //attacker/share/evil",
+            "Game.Plugin, C:\\Windows\\System32\\evil",
+            "Game.Plugin, evil\0name",
+            "..\\evil.Plugin",
+            "evil/ns.Plugin",
+            "Game..Plugin",
+            "",
+        };
+
+        foreach (string bad in badEntryTypes)
+        {
+            Assert.False(CatalogRefreshService.IsValidEntryType(bad, out _), $"Expected invalid entryType: '{bad}'");
+        }
+
+        Assert.True(CatalogRefreshService.IsValidEntryType("TargetPop.TargetPopPlugin, TargetPop", out _));
+        Assert.True(CatalogRefreshService.IsValidEntryType("My_Game.Nested+Plugin, My.Game-1.0", out _));
+
+        string rootDir = Path.Combine(_tempRoot, "path_check_root");
+        Directory.CreateDirectory(rootDir);
+
+        string[] badRelPaths =
+        {
+            "../outside.png",
+            "..\\outside.png",
+            "assets/../../outside.png",
+            "/etc/passwd",
+            "\\Windows\\win.ini",
+            "\\\\server\\share\\thumb.png",
+            "C:\\temp\\thumb.png",
+            "thumb\0.png",
+            ".",
+            "..",
+        };
+
+        foreach (string badPath in badRelPaths)
+        {
+            Assert.False(
+                CatalogRefreshService.TryResolveSafeRelativePath(rootDir, badPath, out _, out _),
+                $"Expected unsafe relative path to be rejected: '{badPath}'");
+        }
+
+        Assert.True(CatalogRefreshService.TryResolveSafeRelativePath(rootDir, "assets/thumbnail.png", out string okFull, out string okNorm));
+        Assert.Equal("assets/thumbnail.png", okNorm);
+        Assert.True(CatalogRefreshService.IsPathStrictlyInsideDirectory(rootDir, okFull));
+
+        // Sibling prefix directory must NOT pass strictly-inside check (e.g. root_extra vs root)
+        string siblingDir = rootDir + "_extra";
+        Assert.False(CatalogRefreshService.IsPathStrictlyInsideDirectory(rootDir, Path.Combine(siblingDir, "evil.dll")));
+
+        // End-to-end Refresh rejection of malicious entryType & malicious thumbnail inside a valid-SHA zip
+        string dataDir = Path.Combine(_tempRoot, "core1_refresh");
+        byte[] badEntryZip = CreateCustomGameZip("badentry", "Bad Entry", "1.0.0", "Bad.Plugin, ..\\..\\outside", thumbnail: "", dllName: "badentry.dll");
+        byte[] badThumbZip = CreateCustomGameZip("badthumb", "Bad Thumb", "1.0.0", "Good.Plugin, badthumb", thumbnail: "../escape.png", dllName: "badthumb.dll");
+
+        using var server = new LocalMockHttpServer();
+        server.SetRoute("/zips/badentry.zip", badEntryZip);
+        server.SetRoute("/zips/badthumb.zip", badThumbZip);
+        server.SetRoute("/manifest.json", BuildManifestJson(new[]
+        {
+            MakeEntry("badentry", "Bad Entry", "1.0.0", ComputeSha256Hex(badEntryZip), badEntryZip.Length, "/zips/badentry.zip", ""),
+            MakeEntry("badthumb", "Bad Thumb", "1.0.0", ComputeSha256Hex(badThumbZip), badThumbZip.Length, "/zips/badthumb.zip", ""),
+        }));
+
+        using var svc = new CatalogRefreshService();
+        RefreshResult res = await svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", new HubStateData());
+        Assert.False(res.Succeeded);
+        Assert.Equal(0, res.InstalledCount);
+        Assert.Equal(2, res.FailedCount);
+        Assert.Contains("entryType", res.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("thumbnail", res.ErrorMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.False(Directory.Exists(HubStateStorage.GetGameDir(dataDir, "badentry")));
+        Assert.False(Directory.Exists(HubStateStorage.GetGameDir(dataDir, "badthumb")));
+    }
+
+    [Fact]
+    public async Task Core2_FailedDataDirCreation_TransitionsToDismissibleFailedPhase_NeverDeadlocks()
+    {
+        // Create a regular FILE at dataDir so Directory.CreateDirectory(dataDir) throws IOException
+        string blockedDataDirPath = Path.Combine(_tempRoot, "blocked_file_as_dir");
+        File.WriteAllText(blockedDataDirPath, "not a directory");
+
+        using var svc = new CatalogRefreshService();
+
+        // 1. Direct RefreshAsync
+        RefreshResult direct = await svc.RefreshAsync(blockedDataDirPath, "http://127.0.0.1:1/manifest.json", new HubStateData());
+        Assert.False(direct.Succeeded);
+        Assert.Equal(RefreshPhase.Failed, direct.FinalSnapshot.Phase);
+        Assert.False(direct.FinalSnapshot.IsBlocking);
+        Assert.False(svc.IsRunning);
+
+        svc.DismissModalIfIdle();
+        Assert.Equal(RefreshPhase.Idle, svc.GetSnapshot().Phase);
+
+        // 2. Fire-and-forget StartRefreshInBackground must ALSO settle cleanly to dismissible Failed (never stuck in FetchingManifest)
+        Assert.True(svc.StartRefreshInBackground(blockedDataDirPath, "http://127.0.0.1:1/manifest.json", new HubStateData()));
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (svc.IsRunning && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(15);
+        }
+
+        RefreshProgressSnapshot snap = svc.GetSnapshot();
+        Assert.False(svc.IsRunning);
+        Assert.Equal(RefreshPhase.Failed, snap.Phase);
+        Assert.False(snap.IsBlocking);
+        Assert.True(snap.HasModalVisible);
+
+        svc.DismissModalIfIdle();
+        Assert.Equal(RefreshPhase.Idle, svc.GetSnapshot().Phase);
+    }
+
+    [Fact]
+    public async Task Core2_ConcurrentStartReturnsFalse_MidStreamCancelCleansUp_AndDisposedGuardsWork()
+    {
+        string dataDir = Path.Combine(_tempRoot, "core2_concurrent_cancel");
+        byte[] alphaZip = CreateGameZip("alpha", "Alpha Wall", "1.0.0", "DLL_A", "BPACK_A");
+
+        var manifestRequested = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseZipChunk = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var server = new LocalMockHttpServer(async (ctx, ct) =>
+        {
+            string path = ctx.Request.Url?.AbsolutePath ?? "/";
+            if (path == "/manifest.json")
+            {
+                byte[] manifest = BuildManifestJson(new[]
+                {
+                    MakeEntry("alpha", "Alpha Wall", "1.0.0", ComputeSha256Hex(alphaZip), alphaZip.Length, "/zips/alpha.zip", ""),
+                });
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentLength64 = manifest.Length;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(manifest, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (path == "/zips/alpha.zip")
+            {
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentLength64 = alphaZip.Length;
+                ctx.Response.ContentType = "application/octet-stream";
+                // Write partial bytes, signal test, then stall until cancelled or released
+                int half = Math.Max(1, alphaZip.Length / 2);
+                await ctx.Response.OutputStream.WriteAsync(alphaZip.AsMemory(0, half), ct).ConfigureAwait(false);
+                await ctx.Response.OutputStream.FlushAsync(ct).ConfigureAwait(false);
+                manifestRequested.TrySetResult(true);
+                await Task.WhenAny(releaseZipChunk.Task, Task.Delay(5000, ct)).ConfigureAwait(false);
+                return;
+            }
+
+            ctx.Response.StatusCode = 404;
+        });
+
+        using var svc = new CatalogRefreshService();
+        Assert.True(svc.StartRefreshInBackground(dataDir, server.BaseUrl + "/manifest.json", new HubStateData()));
+
+        // Wait until download is genuinely mid-stream
+        Assert.True(await Task.WhenAny(manifestRequested.Task, Task.Delay(5000)) == manifestRequested.Task);
+        Assert.True(svc.IsRunning);
+
+        // Concurrent StartRefreshInBackground MUST return false; concurrent RefreshAsync MUST throw InvalidOperationException
+        Assert.False(svc.StartRefreshInBackground(dataDir, server.BaseUrl + "/manifest.json", new HubStateData()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", new HubStateData()));
+
+        // Cancel mid-stream
+        svc.CancelActiveRefresh();
+        releaseZipChunk.TrySetResult(true);
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (svc.IsRunning && DateTime.UtcNow < deadline)
+        {
+            await Task.Delay(15);
+        }
+
+        Assert.False(svc.IsRunning);
+        RefreshProgressSnapshot snap = svc.GetSnapshot();
+        Assert.Equal(RefreshPhase.Cancelled, snap.Phase);
+        Assert.False(snap.IsBlocking);
+        Assert.False(File.Exists(HubStateStorage.GetRefreshLockPath(dataDir)));
+
+        // Disposed guards
+        svc.Dispose();
+        Assert.False(svc.StartRefreshInBackground(dataDir, server.BaseUrl + "/manifest.json", new HubStateData()));
+        svc.CancelActiveRefresh(); // must not throw after dispose
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", new HubStateData()));
+    }
+
+    [Fact]
+    public async Task Core2_PartialFailure_InstallsHealthyGameAndReportsFailedGame()
+    {
+        string dataDir = Path.Combine(_tempRoot, "core2_partial");
+        byte[] goodZip = CreateGameZip("good-game", "Good Game", "1.0.0", "GOOD_DLL", "GOOD_BPACK");
+
+        using var server = new LocalMockHttpServer();
+        server.SetRoute("/zips/good-game.zip", goodZip);
+        // Deliberately do NOT register /zips/missing-game.zip -> 404 failure
+        server.SetRoute("/manifest.json", BuildManifestJson(new[]
+        {
+            MakeEntry("missing-game", "Missing Game", "1.0.0", new string('b', 64), 1234, "/zips/missing-game.zip", ""),
+            MakeEntry("good-game", "Good Game", "1.0.0", ComputeSha256Hex(goodZip), goodZip.Length, "/zips/good-game.zip", ""),
+        }));
+
+        using var svc = new CatalogRefreshService();
+        RefreshResult res = await svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", new HubStateData());
+
+        Assert.False(res.Succeeded);
+        Assert.Equal(1, res.InstalledCount);
+        Assert.Equal(1, res.FailedCount);
+        Assert.Equal(RefreshPhase.Failed, res.FinalSnapshot.Phase);
+        Assert.False(res.FinalSnapshot.IsBlocking);
+        Assert.False(File.Exists(HubStateStorage.GetRefreshLockPath(dataDir)));
+
+        InstalledGameRecord? installedGood = res.UpdatedState.FindGame("good-game");
+        Assert.NotNull(installedGood);
+        Assert.Equal(InstalledGameStatus.Healthy, installedGood!.Status);
+        Assert.True(File.Exists(Path.Combine(HubStateStorage.GetGameDir(dataDir, "good-game"), "good-game.dll")));
+        Assert.Null(res.UpdatedState.FindGame("missing-game"));
+    }
+
+    private static byte[] CreateCustomGameZip(
+        string id,
+        string name,
+        string version,
+        string entryType,
+        string thumbnail,
+        string dllName)
+    {
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var m = new SensorGameManifest
+            {
+                Id = id,
+                Name = name,
+                Version = version,
+                Description = "Custom test zip",
+                EntryType = entryType,
+                Thumbnail = thumbnail,
+                MinHubVersion = "0.1.0",
+            };
+
+            var mbuf = new ArrayBufferWriter<byte>(512);
+            using (var w = new Utf8JsonWriter(mbuf))
+            {
+                SensorGameManifest.WriteTo(w, m);
+            }
+
+            WriteZipEntry(zip, "game.json", mbuf.WrittenSpan.ToArray());
+            WriteZipEntry(zip, dllName, Encoding.UTF8.GetBytes("DUMMY_DLL"));
+        }
+
+        return ms.ToArray();
+    }
+
     private static CatalogGameEntry MakeEntry(
         string id,
         string name,
@@ -379,13 +644,15 @@ internal sealed class LocalMockHttpServer : IDisposable
     private readonly Task _loopTask;
     private readonly ConcurrentDictionary<string, byte[]> _routes = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<string> _requestedPaths = new();
+    private readonly Func<HttpListenerContext, CancellationToken, Task>? _customHandler;
 
     public string BaseUrl { get; }
 
     public IEnumerable<string> RequestedPaths => _requestedPaths.ToArray();
 
-    public LocalMockHttpServer()
+    public LocalMockHttpServer(Func<HttpListenerContext, CancellationToken, Task>? customHandler = null)
     {
+        _customHandler = customHandler;
         int port = GetFreeTcpPort();
         BaseUrl = $"http://127.0.0.1:{port}";
         _listener = new HttpListener();
@@ -420,21 +687,39 @@ internal sealed class LocalMockHttpServer : IDisposable
             string path = ctx.Request.Url?.AbsolutePath ?? "/";
             _requestedPaths.Enqueue(path);
 
-            if (_routes.TryGetValue(path, out byte[]? data))
+            try
             {
-                ctx.Response.StatusCode = 200;
-                ctx.Response.ContentLength64 = data.Length;
-                ctx.Response.ContentType = path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                    ? "application/json"
-                    : "application/octet-stream";
-                await ctx.Response.OutputStream.WriteAsync(data, ct).ConfigureAwait(false);
+                if (_customHandler != null)
+                {
+                    await _customHandler(ctx, ct).ConfigureAwait(false);
+                }
+                else if (_routes.TryGetValue(path, out byte[]? data))
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentLength64 = data.Length;
+                    ctx.Response.ContentType = path.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
+                        ? "application/json"
+                        : "application/octet-stream";
+                    await ctx.Response.OutputStream.WriteAsync(data, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    ctx.Response.StatusCode = 404;
+                }
             }
-            else
+            catch
             {
-                ctx.Response.StatusCode = 404;
             }
-
-            ctx.Response.Close();
+            finally
+            {
+                try
+                {
+                    ctx.Response.Close();
+                }
+                catch
+                {
+                }
+            }
         }
     }
 

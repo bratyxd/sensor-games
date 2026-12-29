@@ -174,7 +174,44 @@ public static unsafe class Program
             effectiveFeedbackAppId);
     }
 
-    private static string? ResolveGameDirectory(string dataDir, string slugOrDir)
+    /// <summary>
+    /// Resolves a game launched from the Hub Launcher grid by <paramref name="gameId"/>.
+    /// Always checks the verified installed directory <c>&lt;dataDir&gt;\games\&lt;gameId&gt;</c> FIRST
+    /// before falling back to repo-local dev folders (never bare CWD lookup, which is reserved for explicit CLI flags).
+    /// </summary>
+    public static string? ResolveInstalledGameDirectory(string dataDir, string gameId)
+    {
+        if (string.IsNullOrWhiteSpace(gameId))
+        {
+            return null;
+        }
+
+        string installed = HubStateStorage.GetGameDir(dataDir, gameId);
+        if (Directory.Exists(installed))
+        {
+            return Path.GetFullPath(installed);
+        }
+
+        string repoLocal = Path.Combine("games", gameId);
+        if (Directory.Exists(repoLocal))
+        {
+            return Path.GetFullPath(repoLocal);
+        }
+
+        if (string.Equals(gameId, "template", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(gameId, "sensor-game-template", StringComparison.OrdinalIgnoreCase))
+        {
+            string templateDir = Path.Combine("template", "sensor-game-template");
+            if (Directory.Exists(templateDir))
+            {
+                return Path.GetFullPath(templateDir);
+            }
+        }
+
+        return null;
+    }
+
+    public static string? ResolveGameDirectory(string dataDir, string slugOrDir)
     {
         if (string.IsNullOrWhiteSpace(slugOrDir))
         {
@@ -186,29 +223,7 @@ public static unsafe class Program
             return Path.GetFullPath(slugOrDir);
         }
 
-        string installed = HubStateStorage.GetGameDir(dataDir, slugOrDir);
-        if (Directory.Exists(installed))
-        {
-            return Path.GetFullPath(installed);
-        }
-
-        string repoLocal = Path.Combine("games", slugOrDir);
-        if (Directory.Exists(repoLocal))
-        {
-            return Path.GetFullPath(repoLocal);
-        }
-
-        if (string.Equals(slugOrDir, "template", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(slugOrDir, "sensor-game-template", StringComparison.OrdinalIgnoreCase))
-        {
-            string templateDir = Path.Combine("template", "sensor-game-template");
-            if (Directory.Exists(templateDir))
-            {
-                return Path.GetFullPath(templateDir);
-            }
-        }
-
-        return null;
+        return ResolveInstalledGameDirectory(dataDir, slugOrDir);
     }
 
     private static int RunHeadlessSmoke(
@@ -227,66 +242,78 @@ public static unsafe class Program
         string logsDir = HubStateStorage.GetLogsDir(dataDir);
         string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
-        var engAlloc = EngineAllocators.Create(
-            persistentBytes: 16 * 1024 * 1024,
-            frameBytes: 4 * 1024 * 1024,
-            scratchBytes: 4 * 1024 * 1024,
-            dynamicBytes: 4 * 1024 * 1024);
-
-        LogState* log = engAlloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(
-            log,
-            ref engAlloc.Persistent,
-            appName: HubVersion.AppName,
-            defaultFileName: "engine.log",
-            minLevel: LogLevel.Info,
-            mirrorToConsole: false,
-            directoryOverride: logsDir,
-            hookExceptions: true);
-
-        AudioConfig audioCfg = AudioConfig.Headless;
-        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
-
-        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
-        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 4096, maxParticles: 4096);
-
-        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
-        *engCtx = new EngineContext
-        {
-            World = world,
-            Allocators = &engAlloc,
-            Gpu = null,
-            Window = null,
-            Assets = &world->Assets,
-            Audio = audio,
-            Log = log,
-            Profiler = null,
-            IsHeadless = 1,
-        };
-
-        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
-        *winState = WindowState.FromHeadless(DefaultWindowWidth, DefaultWindowHeight);
-
-        using var refreshSvc = new CatalogRefreshService();
-        using var feedbackSvc = new FeedbackClientService();
-        using var pluginHost = new GamePluginHost(dataDir);
-
-        var hub = new HubRuntimeState(
-            dataDir, logFilePath, settings, hubState, startupReport,
-            catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
-        hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
-        hub.HasCalibrationFile = WallCalibrationStorage.LoadSharedCalibration(
-            ref hub.Calibration, ref hub.PreferredComPort, ref hub.LidarDetector, log);
-
-        SceneLighting lighting = SceneLighting.Default;
-        PostFxSettings postFx = PostFxSettings.Disabled;
-        ColorF clearCol = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
-
-        SensorGameHostContext hostTemplate = BuildBaseHostContext(
-            engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: true);
+        EngineAllocators engAlloc = default;
+        bool hasEngAlloc = false;
+        LogState* log = null;
+        bool logStarted = false;
+        AudioState* audio = null;
+        CatalogRefreshService? refreshSvc = null;
+        FeedbackClientService? feedbackSvc = null;
+        GamePluginHost? pluginHost = null;
+        SensorGameHostContext hostTemplate = default;
 
         try
         {
+            engAlloc = EngineAllocators.Create(
+                persistentBytes: 16 * 1024 * 1024,
+                frameBytes: 4 * 1024 * 1024,
+                scratchBytes: 4 * 1024 * 1024,
+                dynamicBytes: 4 * 1024 * 1024);
+            hasEngAlloc = true;
+
+            log = engAlloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(
+                log,
+                ref engAlloc.Persistent,
+                appName: HubVersion.AppName,
+                defaultFileName: "engine.log",
+                minLevel: LogLevel.Info,
+                mirrorToConsole: false,
+                directoryOverride: logsDir,
+                hookExceptions: true);
+            logStarted = true;
+
+            AudioConfig audioCfg = AudioConfig.Headless;
+            audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
+
+            EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+            *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 4096, maxParticles: 4096);
+
+            EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+            *engCtx = new EngineContext
+            {
+                World = world,
+                Allocators = &engAlloc,
+                Gpu = null,
+                Window = null,
+                Assets = &world->Assets,
+                Audio = audio,
+                Log = log,
+                Profiler = null,
+                IsHeadless = 1,
+            };
+
+            WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+            *winState = WindowState.FromHeadless(DefaultWindowWidth, DefaultWindowHeight);
+
+            refreshSvc = new CatalogRefreshService();
+            feedbackSvc = new FeedbackClientService();
+            pluginHost = new GamePluginHost(dataDir);
+
+            var hub = new HubRuntimeState(
+                dataDir, logFilePath, settings, hubState, startupReport,
+                catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
+            hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
+            hub.HasCalibrationFile = WallCalibrationStorage.LoadSharedCalibration(
+                ref hub.Calibration, ref hub.PreferredComPort, ref hub.LidarDetector, log);
+
+            SceneLighting lighting = SceneLighting.Default;
+            PostFxSettings postFx = PostFxSettings.Disabled;
+            ColorF clearCol = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
+
+            hostTemplate = BuildBaseHostContext(
+                engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: true);
+
             if (!string.IsNullOrWhiteSpace(opts.LaunchGame))
             {
                 string? gameDir = ResolveGameDirectory(dataDir, opts.LaunchGame);
@@ -316,11 +343,20 @@ public static unsafe class Program
                             ViewportHeight = DefaultWindowHeight,
                             HubTick = (ulong)f,
                         };
+                        pluginHost.BeginGameFrame();
                         pluginHost.StepFixed(in frameIn, FixedStepSec, log);
                         hostTemplate.HubTick = (ulong)f;
                         hostTemplate.DeltaTime = FixedStepSec;
                         pluginHost.ViewSync(in hostTemplate, 1f);
                         pluginHost.ExtractRender(in hostTemplate, 1f);
+
+                        if (pluginHost.IsFaulted)
+                        {
+                            Console.WriteLine($"[FAIL] Plugin faulted on frame {f}: {pluginHost.LastError}");
+                            LogSystem.Error(log, $"Headless smoke plugin fault on frame {f}: {pluginHost.LastError}");
+                            exitCode = 1;
+                            break;
+                        }
                     }
 
                     Span<char> diagBuf = stackalloc char[2048];
@@ -340,14 +376,33 @@ public static unsafe class Program
         }
         finally
         {
-            if (pluginHost.HasActiveGame)
+            if (pluginHost != null)
             {
-                pluginHost.UnloadActiveGame(in hostTemplate, pipeline: null, waitForGcCollect: true);
+                if (pluginHost.HasActiveGame)
+                {
+                    pluginHost.UnloadActiveGame(in hostTemplate, pipeline: null, waitForGcCollect: true);
+                }
+
+                pluginHost.Dispose();
             }
 
-            AudioSystem.Stop(audio);
-            LogSystem.Stop(log);
-            engAlloc.Dispose();
+            refreshSvc?.Dispose();
+            feedbackSvc?.Dispose();
+
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
+            if (logStarted && log != null)
+            {
+                LogSystem.Stop(log);
+            }
+
+            if (hasEngAlloc)
+            {
+                engAlloc.Dispose();
+            }
         }
 
         Console.WriteLine($"[Shutdown] Native leaks: {NativeMemoryTracker.LiveBytes} bytes ({NativeMemoryTracker.LiveBlocks} blocks)");
@@ -400,102 +455,122 @@ public static unsafe class Program
         string logsDir = HubStateStorage.GetLogsDir(dataDir);
         string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
-        var engAlloc = EngineAllocators.Create(
-            persistentBytes: 32 * 1024 * 1024,
-            frameBytes: 8 * 1024 * 1024,
-            scratchBytes: 8 * 1024 * 1024,
-            dynamicBytes: 8 * 1024 * 1024);
-
-        var scriptArena = LinearArena.Create(256 * 1024, StringId.Hash("HubPlaytestScript").Value);
-
-        LogState* log = engAlloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(
-            log,
-            ref engAlloc.Persistent,
-            appName: HubVersion.AppName,
-            defaultFileName: "engine.log",
-            minLevel: LogLevel.Info,
-            mirrorToConsole: false,
-            directoryOverride: logsDir,
-            hookExceptions: true);
-
-        AudioConfig audioCfg = AudioConfig.Headless;
-        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
-
-        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
-        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
-
-        FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
-        *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: !effectiveHeadless);
-
         bool renderEnabled = !effectiveHeadless;
+        EngineAllocators engAlloc = default;
+        bool hasEngAlloc = false;
+        LinearArena scriptArena = default;
+        bool hasScriptArena = false;
+        LogState* log = null;
+        bool logStarted = false;
+        AudioState* audio = null;
+        EngineWorld* world = null;
         PlatformWindow window = default;
+        bool windowInitialized = false;
         GpuContext* gpu = null;
+        bool gpuInitialized = false;
         EnginePipelineState* pipeline = null;
-
-        if (renderEnabled)
-        {
-            window = PlatformSystem.InitWindow(
-                captureThumbnailMode ? "SensorHub Capture Thumbnail" : "SensorHub Playtest",
-                DefaultWindowWidth,
-                DefaultWindowHeight,
-                hidden: effectiveHidden,
-                mode: WindowMode.Windowed,
-                log: log);
-
-            gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
-            GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
-            ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
-            ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world->Assets);
-            if (effectiveHidden)
-            {
-                GpuSystem.EnsureCaptureTarget(ref *gpu, (uint)window.PixelWidth, (uint)window.PixelHeight);
-            }
-        }
-
-        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
-        *engCtx = new EngineContext
-        {
-            World = world,
-            Allocators = &engAlloc,
-            Gpu = gpu,
-            Window = renderEnabled ? &window : null,
-            Assets = &world->Assets,
-            Audio = audio,
-            Log = log,
-            Profiler = profiler,
-            IsHeadless = (byte)(effectiveHeadless ? 1 : 0),
-        };
-
-        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
-        *winState = renderEnabled ? WindowState.FromPlatform(&window) : WindowState.FromHeadless(DefaultWindowWidth, DefaultWindowHeight);
-
-        using var refreshSvc = new CatalogRefreshService();
-        using var feedbackSvc = new FeedbackClientService();
-        using var pluginHost = new GamePluginHost(dataDir);
-
-        var hub = new HubRuntimeState(
-            dataDir, logFilePath, settings, hubState, startupReport,
-            catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
-        hub.HideHubChrome = captureThumbnailMode;
-        hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
-
-        SceneLighting lighting = SceneLighting.Default;
-        PostFxSettings postFx = PostFxSettings.Disabled;
-        ColorF clearCol = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
-
-        SensorGameHostContext hostTemplate = BuildBaseHostContext(
-            engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: effectiveHeadless);
-
+        bool pipelineStarted = false;
+        CatalogRefreshService? refreshSvc = null;
+        FeedbackClientService? feedbackSvc = null;
+        GamePluginHost? pluginHost = null;
+        SensorGameHostContext hostTemplate = default;
         HubAssets hubAssets = default;
-        var launcherUi = new HubUiController();
-        var overlayUi = new CommonOverlayController();
-        var feedbackModal = new FeedbackModalController();
-        feedbackModal.BindLogger(log);
         GCHandle managedHandle = default;
 
         try
         {
+            engAlloc = EngineAllocators.Create(
+                persistentBytes: 32 * 1024 * 1024,
+                frameBytes: 8 * 1024 * 1024,
+                scratchBytes: 8 * 1024 * 1024,
+                dynamicBytes: 8 * 1024 * 1024);
+            hasEngAlloc = true;
+
+            scriptArena = LinearArena.Create(256 * 1024, StringId.Hash("HubPlaytestScript").Value);
+            hasScriptArena = true;
+
+            log = engAlloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(
+                log,
+                ref engAlloc.Persistent,
+                appName: HubVersion.AppName,
+                defaultFileName: "engine.log",
+                minLevel: LogLevel.Info,
+                mirrorToConsole: false,
+                directoryOverride: logsDir,
+                hookExceptions: true);
+            logStarted = true;
+
+            AudioConfig audioCfg = AudioConfig.Headless;
+            audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
+
+            world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+            *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
+
+            FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
+            *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: !effectiveHeadless);
+
+            if (renderEnabled)
+            {
+                window = PlatformSystem.InitWindow(
+                    captureThumbnailMode ? "SensorHub Capture Thumbnail" : "SensorHub Playtest",
+                    DefaultWindowWidth,
+                    DefaultWindowHeight,
+                    hidden: effectiveHidden,
+                    mode: WindowMode.Windowed,
+                    log: log);
+                windowInitialized = true;
+
+                gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
+                GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
+                gpuInitialized = true;
+                ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
+                ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world->Assets);
+                if (effectiveHidden)
+                {
+                    GpuSystem.EnsureCaptureTarget(ref *gpu, (uint)window.PixelWidth, (uint)window.PixelHeight);
+                }
+            }
+
+            EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+            *engCtx = new EngineContext
+            {
+                World = world,
+                Allocators = &engAlloc,
+                Gpu = gpu,
+                Window = renderEnabled ? &window : null,
+                Assets = &world->Assets,
+                Audio = audio,
+                Log = log,
+                Profiler = profiler,
+                IsHeadless = (byte)(effectiveHeadless ? 1 : 0),
+            };
+
+            WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+            *winState = renderEnabled ? WindowState.FromPlatform(&window) : WindowState.FromHeadless(DefaultWindowWidth, DefaultWindowHeight);
+
+            refreshSvc = new CatalogRefreshService();
+            feedbackSvc = new FeedbackClientService();
+            pluginHost = new GamePluginHost(dataDir);
+
+            var hub = new HubRuntimeState(
+                dataDir, logFilePath, settings, hubState, startupReport,
+                catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
+            hub.HideHubChrome = captureThumbnailMode;
+            hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
+
+            SceneLighting lighting = SceneLighting.Default;
+            PostFxSettings postFx = PostFxSettings.Disabled;
+            ColorF clearCol = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
+
+            hostTemplate = BuildBaseHostContext(
+                engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: effectiveHeadless);
+
+            var launcherUi = new HubUiController();
+            var overlayUi = new CommonOverlayController();
+            var feedbackModal = new FeedbackModalController();
+            feedbackModal.BindLogger(log);
+
             if (!PlaytestScriptSystem.LoadFromFile(scriptPath, ref scriptArena, out PlaytestScriptData script, out string scriptErr))
             {
                 Console.WriteLine($"[Playtest FAIL] {scriptErr}");
@@ -559,6 +634,7 @@ public static unsafe class Program
                     pipeline = engAlloc.Persistent.Alloc<EnginePipelineState>(1, 64);
                     *pipeline = default;
                     EnginePipelineSystem.Start(pipeline, logicCtx, &RunLogicFrame, in builtinShaders);
+                    pipelineStarted = true;
                 }
 
                 InputState held = default;
@@ -810,12 +886,17 @@ public static unsafe class Program
         }
         finally
         {
-            if (pluginHost.HasActiveGame)
+            if (pluginHost != null)
             {
-                pluginHost.UnloadActiveGame(in hostTemplate, pipeline, waitForGcCollect: true);
+                if (pluginHost.HasActiveGame)
+                {
+                    pluginHost.UnloadActiveGame(in hostTemplate, pipelineStarted ? pipeline : null, waitForGcCollect: true);
+                }
+
+                pluginHost.Dispose();
             }
 
-            if (pipeline != null)
+            if (pipelineStarted && pipeline != null)
             {
                 EnginePipelineSystem.Stop(pipeline);
             }
@@ -827,23 +908,47 @@ public static unsafe class Program
 
             if (renderEnabled)
             {
-                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubLauncherSceneId, ref engAlloc.Scratch);
-                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubOverlaySceneId, ref engAlloc.Scratch);
-                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubDebugSceneId, ref engAlloc.Scratch);
-                hubAssets.Dispose(ref world->Assets);
-                if (gpu != null)
+                if (world != null && hasEngAlloc)
                 {
-                    GpuSystem.Dispose(ref *gpu, ref world->Assets);
+                    EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubLauncherSceneId, ref engAlloc.Scratch);
+                    EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubOverlaySceneId, ref engAlloc.Scratch);
+                    EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubDebugSceneId, ref engAlloc.Scratch);
+                    hubAssets.Dispose(ref world->Assets);
+                    if (gpuInitialized && gpu != null)
+                    {
+                        GpuSystem.Dispose(ref *gpu, ref world->Assets);
+                    }
                 }
 
-                PlatformSystem.SetCursorVisible(ref window, true);
-                PlatformSystem.Shutdown(ref window);
+                if (windowInitialized)
+                {
+                    PlatformSystem.SetCursorVisible(ref window, true);
+                    PlatformSystem.Shutdown(ref window);
+                }
             }
 
-            AudioSystem.Stop(audio);
-            LogSystem.Stop(log);
-            scriptArena.Dispose();
-            engAlloc.Dispose();
+            refreshSvc?.Dispose();
+            feedbackSvc?.Dispose();
+
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
+            if (logStarted && log != null)
+            {
+                LogSystem.Stop(log);
+            }
+
+            if (hasScriptArena)
+            {
+                scriptArena.Dispose();
+            }
+
+            if (hasEngAlloc)
+            {
+                engAlloc.Dispose();
+            }
         }
 
         Console.WriteLine($"[Playtest Shutdown] Native leaks: {NativeMemoryTracker.LiveBytes} bytes ({NativeMemoryTracker.LiveBlocks} blocks), Failures={failures}");
@@ -934,6 +1039,7 @@ public static unsafe class Program
                 hub.RecordDebugHit(in injectedHits[h]);
             }
 
+            pluginHost.BeginGameFrame();
             pluginHost.StepFixed(in gameFrame, FixedStepSec, log);
 
             hostTemplate.Calibration = hub.Calibration;
@@ -966,125 +1072,151 @@ public static unsafe class Program
         string logsDir = HubStateStorage.GetLogsDir(dataDir);
         string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
-        var engAlloc = EngineAllocators.Create(
-            persistentBytes: 32 * 1024 * 1024,
-            frameBytes: 8 * 1024 * 1024,
-            scratchBytes: 8 * 1024 * 1024,
-            dynamicBytes: 8 * 1024 * 1024);
-
-        LogState* log = engAlloc.Persistent.Alloc<LogState>(1, 64);
-        LogSystem.Start(
-            log,
-            ref engAlloc.Persistent,
-            appName: HubVersion.AppName,
-            defaultFileName: "engine.log",
-            minLevel: LogLevel.Info,
-            mirrorToConsole: false,
-            directoryOverride: logsDir,
-            hookExceptions: true);
-
-        LogSystem.Info(log, $"SensorHub v{HubVersion.Current} starting (startupCheck={startupReport.ElapsedMs:F2}ms, games={hubState.Games.Count}, recoveredCrash={startupReport.RecoveredFromCrash}, prunedLogs={startupReport.PrunedLogFiles})");
-
-        bool interactiveRun = opts.MaxFrames <= 0 && !opts.Hidden;
-        AudioConfig audioCfg = interactiveRun ? AudioConfig.Default : AudioConfig.Headless;
-        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
-        ApplyAudioSettings(audio, settings);
-
-        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
-        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
-
-        FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
-        *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: true);
-
-        FramePacer* pacer = engAlloc.Persistent.Alloc<FramePacer>(1, 64);
-        *pacer = FramePacer.Create(targetFps: 0, vsync: true);
-
-        ProfilerOverlay* profOverlay = engAlloc.Persistent.Alloc<ProfilerOverlay>(1, 64);
-        *profOverlay = default;
-
-        WindowMode initialMode = (opts.Windowed || opts.Hidden || !settings.BorderlessFullscreen)
-            ? WindowMode.Windowed
-            : WindowMode.BorderlessFullscreen;
-
-        PlatformWindow window = PlatformSystem.InitWindow(
-            $"SensorHub v{HubVersion.Current}",
-            DefaultWindowWidth,
-            DefaultWindowHeight,
-            hidden: opts.Hidden,
-            mode: initialMode,
-            log: log,
-            displayIndex: settings.DisplayIndex);
-
-        GpuContext* gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
-        GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
-        FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, true);
-
-        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
-        *engCtx = new EngineContext
-        {
-            World = world,
-            Allocators = &engAlloc,
-            Gpu = gpu,
-            Window = &window,
-            Assets = &world->Assets,
-            Audio = audio,
-            Log = log,
-            Profiler = profiler,
-            IsHeadless = 0,
-        };
-
-        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
-        *winState = WindowState.FromPlatform(&window);
-
-        using var refreshSvc = new CatalogRefreshService();
-        using var feedbackSvc = new FeedbackClientService();
-        using var pluginHost = new GamePluginHost(dataDir);
-
-        var hub = new HubRuntimeState(
-            dataDir, logFilePath, settings, hubState, startupReport,
-            catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
-        hub.ViewportWidth = window.PixelWidth;
-        hub.ViewportHeight = window.PixelHeight;
-        hub.OverlayOpen = opts.OpenSettings;
-        hub.FeedbackModalOpen = opts.OpenFeedback;
-        hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
-        hub.HasCalibrationFile = WallCalibrationStorage.LoadSharedCalibration(
-            ref hub.Calibration, ref hub.PreferredComPort, ref hub.LidarDetector, log);
-
-        RefreshConnectedDisplays(ref window, hub);
-
+        EngineAllocators engAlloc = default;
+        bool hasEngAlloc = false;
+        LogState* log = null;
+        bool logStarted = false;
+        AudioState* audio = null;
+        EngineWorld* world = null;
+        PlatformWindow window = default;
+        bool windowInitialized = false;
+        GpuContext* gpu = null;
+        bool gpuInitialized = false;
+        EngineContext* engCtx = null;
+        WindowState* winState = null;
+        ProfilerOverlay* profOverlay = null;
+        bool profOverlayCreated = false;
+        EnginePipelineState* pipeline = null;
+        bool pipelineStarted = false;
+        HubLogicContext* logicCtx = null;
         bool lidarStarted = false;
-        if (interactiveRun && LidarSerialSystem.IsSupportedPlatform)
-        {
-            LidarSerialSystem.Start(hub.PreferredComPort.ToString(), log);
-            lidarStarted = true;
-            hub.LidarStarted = true;
-        }
-
-        EnginePipelineState* pipeline = engAlloc.Persistent.Alloc<EnginePipelineState>(1, 64);
-        *pipeline = default;
-
         HubAssets hubAssets = default;
-        var thumbnailCache = new HubThumbnailCache();
-        hub.ThumbnailCache = thumbnailCache;
-        var launcherUi = new HubUiController();
-        var overlayUi = new CommonOverlayController();
-        var feedbackModal = new FeedbackModalController();
-        feedbackModal.BindLogger(log);
-
-        var controllers = new ManagedHubControllers
-        {
-            Hub = hub,
-            LauncherUi = launcherUi,
-            OverlayUi = overlayUi,
-            FeedbackModal = feedbackModal,
-        };
-        GCHandle managedHandle = GCHandle.Alloc(controllers);
-
-        HubLogicContext* logicCtx = engAlloc.Persistent.Alloc<HubLogicContext>(1, 64);
+        HubThumbnailCache? thumbnailCache = null;
+        CatalogRefreshService? refreshSvc = null;
+        FeedbackClientService? feedbackSvc = null;
+        GamePluginHost? pluginHost = null;
+        HubRuntimeState? hub = null;
+        GCHandle managedHandle = default;
 
         try
         {
+            engAlloc = EngineAllocators.Create(
+                persistentBytes: 32 * 1024 * 1024,
+                frameBytes: 8 * 1024 * 1024,
+                scratchBytes: 8 * 1024 * 1024,
+                dynamicBytes: 8 * 1024 * 1024);
+            hasEngAlloc = true;
+
+            log = engAlloc.Persistent.Alloc<LogState>(1, 64);
+            LogSystem.Start(
+                log,
+                ref engAlloc.Persistent,
+                appName: HubVersion.AppName,
+                defaultFileName: "engine.log",
+                minLevel: LogLevel.Info,
+                mirrorToConsole: false,
+                directoryOverride: logsDir,
+                hookExceptions: true);
+            logStarted = true;
+
+            LogSystem.Info(log, $"SensorHub v{HubVersion.Current} starting (startupCheck={startupReport.ElapsedMs:F2}ms, games={hubState.Games.Count}, recoveredCrash={startupReport.RecoveredFromCrash}, prunedLogs={startupReport.PrunedLogFiles})");
+
+            bool interactiveRun = opts.MaxFrames <= 0 && !opts.Hidden;
+            AudioConfig audioCfg = interactiveRun ? AudioConfig.Default : AudioConfig.Headless;
+            audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg, log);
+            ApplyAudioSettings(audio, settings);
+
+            world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+            *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
+
+            FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
+            *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: true);
+
+            FramePacer* pacer = engAlloc.Persistent.Alloc<FramePacer>(1, 64);
+            *pacer = FramePacer.Create(targetFps: 0, vsync: true);
+
+            profOverlay = engAlloc.Persistent.Alloc<ProfilerOverlay>(1, 64);
+            *profOverlay = default;
+
+            WindowMode initialMode = (opts.Windowed || opts.Hidden || !settings.BorderlessFullscreen)
+                ? WindowMode.Windowed
+                : WindowMode.BorderlessFullscreen;
+
+            window = PlatformSystem.InitWindow(
+                $"SensorHub v{HubVersion.Current}",
+                DefaultWindowWidth,
+                DefaultWindowHeight,
+                hidden: opts.Hidden,
+                mode: initialMode,
+                log: log,
+                displayIndex: settings.DisplayIndex);
+            windowInitialized = true;
+
+            gpu = engAlloc.Persistent.Alloc<GpuContext>(1, 64);
+            GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
+            gpuInitialized = true;
+            FramePacerSystem.ApplyVSync(ref *pacer, ref *gpu, true);
+
+            engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+            *engCtx = new EngineContext
+            {
+                World = world,
+                Allocators = &engAlloc,
+                Gpu = gpu,
+                Window = &window,
+                Assets = &world->Assets,
+                Audio = audio,
+                Log = log,
+                Profiler = profiler,
+                IsHeadless = 0,
+            };
+
+            winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+            *winState = WindowState.FromPlatform(&window);
+
+            refreshSvc = new CatalogRefreshService();
+            feedbackSvc = new FeedbackClientService();
+            pluginHost = new GamePluginHost(dataDir);
+
+            hub = new HubRuntimeState(
+                dataDir, logFilePath, settings, hubState, startupReport,
+                catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
+            hub.ViewportWidth = window.PixelWidth;
+            hub.ViewportHeight = window.PixelHeight;
+            hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
+            hub.HasCalibrationFile = WallCalibrationStorage.LoadSharedCalibration(
+                ref hub.Calibration, ref hub.PreferredComPort, ref hub.LidarDetector, log);
+
+            RefreshConnectedDisplays(ref window, hub);
+
+            if (interactiveRun && LidarSerialSystem.IsSupportedPlatform)
+            {
+                LidarSerialSystem.Start(hub.PreferredComPort.ToString(), log);
+                lidarStarted = true;
+                hub.LidarStarted = true;
+            }
+
+            pipeline = engAlloc.Persistent.Alloc<EnginePipelineState>(1, 64);
+            *pipeline = default;
+
+            thumbnailCache = new HubThumbnailCache();
+            hub.ThumbnailCache = thumbnailCache;
+            var launcherUi = new HubUiController();
+            var overlayUi = new CommonOverlayController();
+            var feedbackModal = new FeedbackModalController();
+            feedbackModal.BindLogger(log);
+
+            var controllers = new ManagedHubControllers
+            {
+                Hub = hub,
+                LauncherUi = launcherUi,
+                OverlayUi = overlayUi,
+                FeedbackModal = feedbackModal,
+            };
+            managedHandle = GCHandle.Alloc(controllers);
+
+            logicCtx = engAlloc.Persistent.Alloc<HubLogicContext>(1, 64);
+
             ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
             ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world->Assets);
 
@@ -1101,6 +1233,7 @@ public static unsafe class Program
                 window.PixelHeight,
                 ProfilerAnchor.TopLeft,
                 startVisible: false);
+            profOverlayCreated = true;
 
             BatchRenderer.UploadPendingAssets(ref *gpu, ref *world);
 
@@ -1125,6 +1258,7 @@ public static unsafe class Program
 
             RenderShaderDefaults builtinShaders = GpuSystem.GetBuiltinShaders(in *gpu);
             EnginePipelineSystem.Start(pipeline, logicCtx, &RunLogicFrame, in builtinShaders);
+            pipelineStarted = true;
 
             // Handle optional CLI initial triggers
             if (!string.IsNullOrWhiteSpace(opts.LaunchGame))
@@ -1145,10 +1279,23 @@ public static unsafe class Program
                 hub.RefreshService.StartRefreshInBackground(dataDir, hub.EffectiveCatalogUrl, hub.State);
             }
 
+            // Apply initial CLI overlay/feedback flags AFTER startup LaunchGameAtBarrier (mutually exclusive; Feedback takes precedence)
+            if (opts.OpenFeedback)
+            {
+                hub.FeedbackModalOpen = true;
+                hub.OverlayOpen = false;
+            }
+            else if (opts.OpenSettings)
+            {
+                hub.OverlayOpen = true;
+                hub.FeedbackModalOpen = false;
+            }
+
             // Apply initial OS cursor visibility (NEVER SetMouseLock!)
             bool lastCursorVisible = hub.ShouldShowOsCursor;
             PlatformSystem.SetCursorVisible(ref window, lastCursorVisible);
             bool lastTextInputActive = false;
+            bool lastOverlayOpen = hub.OverlayOpen;
             bool lastSoundEnabled = settings.SoundEnabled;
             float lastVolume = settings.MasterVolume;
 
@@ -1255,6 +1402,15 @@ public static unsafe class Program
                     lastCursorVisible = wantCursor;
                 }
 
+                // 8. Refresh connected displays at the Main-Thread quiescent barrier whenever Settings opens
+                bool curOverlayOpen = hub.OverlayOpen;
+                if (curOverlayOpen && !lastOverlayOpen)
+                {
+                    RefreshConnectedDisplays(ref window, hub);
+                }
+
+                lastOverlayOpen = curOverlayOpen;
+
                 FramePacerSystem.BeginFrame(ref *pacer);
                 ProfilerSystem.BeginFrame(ref *profiler);
 
@@ -1267,6 +1423,10 @@ public static unsafe class Program
                 *winState = WindowState.FromPlatform(&window);
                 hub.ViewportWidth = window.PixelWidth;
                 hub.ViewportHeight = window.PixelHeight;
+                if (window.DisplayIndex >= 0)
+                {
+                    hub.CurrentDisplayIndex = window.DisplayIndex;
+                }
 
                 if (mainInput.WasWindowFocusLost)
                 {
@@ -1299,6 +1459,10 @@ public static unsafe class Program
                 if (mainInput.IsKeyPressed(KeyCode.F11))
                 {
                     ToggleFullscreenAndApplyCursor(ref window, hub, ref lastCursorVisible);
+                    *winState = WindowState.FromPlatform(&window);
+                    hub.ViewportWidth = window.PixelWidth;
+                    hub.ViewportHeight = window.PixelHeight;
+                    HubSettingsStorage.SaveAtomic(hub.DataDir, hub.Settings);
                 }
 
                 var fin = new PipelineFrameInput
@@ -1344,14 +1508,22 @@ public static unsafe class Program
         }
         finally
         {
-            if (hub.PluginHost.HasActiveGame)
+            if (pluginHost != null)
             {
-                SensorGameHostContext host = BuildBaseHostContext(
-                    engCtx, winState, &logicCtx->ActiveLighting, &logicCtx->ActivePostFx, &logicCtx->ActiveClearColor, hub, headless: false);
-                hub.PluginHost.UnloadActiveGame(in host, pipeline, waitForGcCollect: true);
+                if (pluginHost.HasActiveGame && hub != null && engCtx != null && winState != null && logicCtx != null)
+                {
+                    SensorGameHostContext host = BuildBaseHostContext(
+                        engCtx, winState, &logicCtx->ActiveLighting, &logicCtx->ActivePostFx, &logicCtx->ActiveClearColor, hub, headless: false);
+                    pluginHost.UnloadActiveGame(in host, pipelineStarted ? pipeline : null, waitForGcCollect: true);
+                }
+
+                pluginHost.Dispose();
             }
 
-            EnginePipelineSystem.Stop(pipeline);
+            if (pipelineStarted && pipeline != null)
+            {
+                EnginePipelineSystem.Stop(pipeline);
+            }
 
             if (lidarStarted)
             {
@@ -1363,20 +1535,49 @@ public static unsafe class Program
                 managedHandle.Free();
             }
 
-            ProfilerOverlaySystem.Destroy(ref *profOverlay, ref *world);
-            EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubLauncherSceneId, ref engAlloc.Scratch);
-            EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubOverlaySceneId, ref engAlloc.Scratch);
-            EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubDebugSceneId, ref engAlloc.Scratch);
-            thumbnailCache.Dispose(ref world->Assets, gpu, pipeline: null);
-            hubAssets.Dispose(ref world->Assets);
+            if (world != null && hasEngAlloc)
+            {
+                if (profOverlayCreated && profOverlay != null)
+                {
+                    ProfilerOverlaySystem.Destroy(ref *profOverlay, ref *world);
+                }
 
-            GpuSystem.Dispose(ref *gpu, ref world->Assets);
-            PlatformSystem.StopTextInput(ref window);
-            PlatformSystem.SetCursorVisible(ref window, true);
-            PlatformSystem.Shutdown(ref window);
-            AudioSystem.Stop(audio);
-            LogSystem.Stop(log);
-            engAlloc.Dispose();
+                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubLauncherSceneId, ref engAlloc.Scratch);
+                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubOverlaySceneId, ref engAlloc.Scratch);
+                EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubDebugSceneId, ref engAlloc.Scratch);
+                thumbnailCache?.Dispose(ref world->Assets, gpuInitialized ? gpu : null, pipeline: null);
+                hubAssets.Dispose(ref world->Assets);
+
+                if (gpuInitialized && gpu != null)
+                {
+                    GpuSystem.Dispose(ref *gpu, ref world->Assets);
+                }
+            }
+
+            if (windowInitialized)
+            {
+                PlatformSystem.StopTextInput(ref window);
+                PlatformSystem.SetCursorVisible(ref window, true);
+                PlatformSystem.Shutdown(ref window);
+            }
+
+            refreshSvc?.Dispose();
+            feedbackSvc?.Dispose();
+
+            if (audio != null)
+            {
+                AudioSystem.Stop(audio);
+            }
+
+            if (logStarted && log != null)
+            {
+                LogSystem.Stop(log);
+            }
+
+            if (hasEngAlloc)
+            {
+                engAlloc.Dispose();
+            }
         }
 
         Console.WriteLine($"[SensorHub Shutdown] Native leaks: {NativeMemoryTracker.LiveBytes} bytes ({NativeMemoryTracker.LiveBlocks} blocks)");
@@ -1401,18 +1602,31 @@ public static unsafe class Program
         float vpW = frameIn.ViewportWidth > 1f ? frameIn.ViewportWidth : DefaultWindowWidth;
         float vpH = frameIn.ViewportHeight > 1f ? frameIn.ViewportHeight : DefaultWindowHeight;
 
-        // 1. Handle ESC / Gamepad Start toggle for Common Overlay / Feedback Modal
+        // 1. Handle ESC / Gamepad Start toggle for Refresh Modal / Feedback Modal / Common Overlay
         bool escOrStart = frameIn.Input.IsKeyPressed(KeyCode.Escape) ||
                           frameIn.Input.IsGamepadButtonPressed(GamepadButton.Start);
         if (escOrStart && !hub.WantsOsTextInput)
         {
-            if (hub.FeedbackModalOpen)
+            RefreshProgressSnapshot refreshSnap = hub.RefreshService.GetSnapshot();
+            if (refreshSnap.HasModalVisible)
+            {
+                if (!refreshSnap.IsBlocking)
+                {
+                    hub.RefreshService.DismissModalIfIdle();
+                }
+            }
+            else if (hub.FeedbackModalOpen)
             {
                 hub.FeedbackModalOpen = false;
+                controllers.FeedbackModal.ResetTransientStatus();
             }
-            else if (!hub.RefreshService.GetSnapshot().IsBlocking)
+            else
             {
                 hub.OverlayOpen = !hub.OverlayOpen;
+                if (hub.OverlayOpen)
+                {
+                    hub.ClearPendingGameplayHits();
+                }
             }
         }
 
@@ -1455,8 +1669,20 @@ public static unsafe class Program
         }
 
         // Mouse Test Click -> WallHitInput (Mouse) during active gameplay when no overlay is open
+        // and pointer is NOT over the corner Menu (ESC) button
         bool uiOwnsInput = hub.ScreenMode == HubScreenMode.Launcher || hub.IsAnyBlockingOverlayOpen;
-        if (!uiOwnsInput && hub.Settings.MouseTestClickEnabled && frameIn.Input.IsMousePressed(0) && hitCount < tickHits.Length)
+        bool overCornerMenu = !hub.HideHubChrome &&
+                              controllers.OverlayUi.IsPointInCornerMenuButton(
+                                  frameIn.Input.MouseX,
+                                  frameIn.Input.MouseY,
+                                  vpW,
+                                  vpH,
+                                  hub.ScreenMode);
+        if (!uiOwnsInput &&
+            !overCornerMenu &&
+            hub.Settings.MouseTestClickEnabled &&
+            frameIn.Input.IsMousePressed(0) &&
+            hitCount < tickHits.Length)
         {
             WallCalibration.ViewportToWall(frameIn.Input.MouseX, frameIn.Input.MouseY, vpW, vpH, out float u, out float v);
             tickHits[hitCount++] = new WallHitInput
@@ -1468,17 +1694,35 @@ public static unsafe class Program
             };
         }
 
-        // Record hits for Debug Overlay + bridge LiDAR/Synthetic hits into UI pointer clicks when Hub/Overlay is open
+        // Record hits for Debug Overlay + bridge LiDAR/Synthetic hits into UI clicks OR buffer for gameplay substeps
+        if (uiOwnsInput)
+        {
+            hub.ClearPendingGameplayHits();
+        }
+
         for (int i = 0; i < hitCount; i++)
         {
             hub.RecordDebugHit(in tickHits[i]);
-            if (uiOwnsInput && tickHits[i].Source != WallHitSource.Mouse)
+            if (uiOwnsInput)
             {
-                hub.UiInputBridge.QueueWallHitClick(tickHits[i].U, tickHits[i].V, vpW, vpH);
+                if (tickHits[i].Source != WallHitSource.Mouse)
+                {
+                    hub.UiInputBridge.QueueWallHitClick(tickHits[i].U, tickHits[i].V, vpW, vpH);
+                }
+            }
+            else if (ctx->SingleStepPlaytestMode == 0)
+            {
+                hub.PendingGameplayHits.TryEnqueue(in tickHits[i]);
             }
         }
 
         hub.StepDebugRings(dt);
+
+        // Reset active game's per-frame linear allocator once per logic frame (before fixed substeps + ViewSync/ExtractRender)
+        if (hub.ScreenMode == HubScreenMode.InGame && hub.PluginHost.HasActiveGame && !hub.PluginHost.IsFaulted)
+        {
+            hub.PluginHost.BeginGameFrame();
+        }
 
         // 3. Step fixed simulation for active game plugin (and debounce LiDAR)
         if (ctx->SingleStepPlaytestMode != 0)
@@ -1488,13 +1732,25 @@ public static unsafe class Program
         else
         {
             ctx->FixedAccumulator += dt;
-            bool consumedHits = false;
+            Span<WallHitInput> bufferedHits = stackalloc WallHitInput[WallHitBuffer.Capacity];
+            InputState substepInput = frameIn.Input;
             int substeps = 0;
             while (ctx->FixedAccumulator >= FixedStepSec && substeps < 4)
             {
-                ReadOnlySpan<WallHitInput> stepHits = consumedHits ? ReadOnlySpan<WallHitInput>.Empty : tickHits.Slice(0, hitCount);
-                consumedHits = true;
-                StepFixedTick(ctx, hub, in frameIn.Input, stepHits, vpW, vpH);
+                int drained = 0;
+                if (substeps == 0 && !hub.PendingGameplayHits.IsEmpty)
+                {
+                    drained = hub.PendingGameplayHits.DrainTo(bufferedHits);
+                }
+
+                StepFixedTick(ctx, hub, in substepInput, bufferedHits.Slice(0, drained), vpW, vpH);
+
+                if (substeps == 0)
+                {
+                    // Clear one-shot press/release edge flags so multi-substep catch-up frames never double-fire edges
+                    substepInput.BeginFrame();
+                }
+
                 ctx->FixedAccumulator -= FixedStepSec;
                 substeps++;
             }
@@ -1677,7 +1933,7 @@ public static unsafe class Program
             }
             else if (!string.IsNullOrEmpty(launchGameId))
             {
-                resolvedDir = ResolveGameDirectory(hub.DataDir, launchGameId);
+                resolvedDir = ResolveInstalledGameDirectory(hub.DataDir, launchGameId);
             }
 
             if (resolvedDir != null)
@@ -1711,15 +1967,31 @@ public static unsafe class Program
         if (toggleFullscreen)
         {
             ToggleFullscreenAndApplyCursor(ref window, hub, ref lastCursorVisible);
+            fixed (PlatformWindow* wp = &window)
+            {
+                *ctx->WindowState = WindowState.FromPlatform(wp);
+            }
+
+            hub.ViewportWidth = window.PixelWidth;
+            hub.ViewportHeight = window.PixelHeight;
             saveSettings = true;
         }
 
         if (moveDisplayIndex != int.MinValue)
         {
-            if (PlatformSystem.MoveToDisplay(ref window, moveDisplayIndex, log))
+            RefreshConnectedDisplays(ref window, hub);
+            int targetIdx = hub.DisplayCount > 0 ? Math.Abs(moveDisplayIndex) % hub.DisplayCount : 0;
+            if (PlatformSystem.MoveToDisplay(ref window, targetIdx, log))
             {
                 hub.Settings.DisplayIndex = window.DisplayIndex;
                 RefreshConnectedDisplays(ref window, hub);
+                fixed (PlatformWindow* wp = &window)
+                {
+                    *ctx->WindowState = WindowState.FromPlatform(wp);
+                }
+
+                hub.ViewportWidth = window.PixelWidth;
+                hub.ViewportHeight = window.PixelHeight;
                 PlatformSystem.SetCursorVisible(ref window, hub.ShouldShowOsCursor);
                 lastCursorVisible = hub.ShouldShowOsCursor;
                 saveSettings = true;
@@ -1758,6 +2030,8 @@ public static unsafe class Program
 
         if (hub.PluginHost.LoadGame(gameDir, in host, pipeline, out string err))
         {
+            hub.ClearPendingGameplayHits();
+            ctx->FixedAccumulator = 0f;
             hub.ScreenMode = HubScreenMode.InGame;
             hub.OverlayOpen = false;
             hub.FeedbackModalOpen = false;
@@ -1767,6 +2041,7 @@ public static unsafe class Program
         }
         else
         {
+            hub.ClearPendingGameplayHits();
             hub.ScreenMode = HubScreenMode.Launcher;
             launcherUi.SetActive(ref *ctx->World, active: true);
             hub.SetNotice(err, isError: true);
@@ -1786,6 +2061,8 @@ public static unsafe class Program
             ctx->EngineCtx, ctx->WindowState, &ctx->ActiveLighting, &ctx->ActivePostFx, &ctx->ActiveClearColor, hub, headless: false);
 
         hub.PluginHost.UnloadActiveGame(in host, pipeline, waitForGcCollect: false);
+        hub.ClearPendingGameplayHits();
+        ctx->FixedAccumulator = 0f;
         hub.ScreenMode = HubScreenMode.Launcher;
         hub.OverlayOpen = false;
         launcherUi.SetActive(ref *ctx->World, active: true);

@@ -39,11 +39,73 @@ public sealed class FeedbackModalController
     private bool _includeDiagnostics = true;
 
     private bool _isSubmitting;
+    private bool _clearInputsOnLogicThread;
     private FeedbackSubmitResult? _lastResult;
     private string _clientValidationError = string.Empty;
     private nint _logPtr;
 
     public unsafe void BindLogger(LogState* log) => _logPtr = (nint)log;
+
+    public bool IsSubmitting
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _isSubmitting;
+            }
+        }
+    }
+
+    public FeedbackSubmitResult? LastResult
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _lastResult;
+            }
+        }
+    }
+
+    public string ClientValidationError
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _clientValidationError;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Clears transient validation errors and prior submission confirmation/error banners
+    /// (skipped safely while a submission is currently in flight).
+    /// </summary>
+    public void ResetTransientStatus()
+    {
+        lock (_sync)
+        {
+            if (_isSubmitting)
+            {
+                return;
+            }
+
+            _clientValidationError = string.Empty;
+            _lastResult = null;
+        }
+    }
+
+    internal void SetTransientStatusForTest(string validationError, FeedbackSubmitResult? lastResult, bool isSubmitting = false)
+    {
+        lock (_sync)
+        {
+            _clientValidationError = validationError ?? string.Empty;
+            _lastResult = lastResult;
+            _isSubmitting = isSubmitting;
+        }
+    }
 
     public void DrawModal(
         ref UiContext ui,
@@ -56,10 +118,21 @@ public sealed class FeedbackModalController
     {
         bool submitting;
         FeedbackSubmitResult? result;
+        string clientValidationError;
+        bool shouldClearInputs;
         lock (_sync)
         {
             submitting = _isSubmitting;
             result = _lastResult;
+            clientValidationError = _clientValidationError;
+            shouldClearInputs = _clearInputsOnLogicThread;
+            _clearInputsOnLogicThread = false;
+        }
+
+        if (shouldClearInputs)
+        {
+            _titleInput = default;
+            _descriptionInput = default;
         }
 
         UiStyle scrim = UiStyle.DefaultPanel(s_scrim);
@@ -117,7 +190,9 @@ public sealed class FeedbackModalController
         UiStyle titleBox = MakeInputStyle(assets, 46f, submitting);
         if (UiSystem.TextInput(ref ui, StringId.Hash("fb_input_title"), ref _titleInput, in titleBox, in input, in world.Assets))
         {
-            _clientValidationError = string.Empty;
+            ResetTransientStatus();
+            clientValidationError = string.Empty;
+            result = null;
         }
 
         // Problem Description field
@@ -129,7 +204,9 @@ public sealed class FeedbackModalController
         descBox.TextAlignV = TextAlignmentV.Top;
         if (UiSystem.TextInput(ref ui, StringId.Hash("fb_input_desc"), ref _descriptionInput, in descBox, in input, in world.Assets))
         {
-            _clientValidationError = string.Empty;
+            ResetTransientStatus();
+            clientValidationError = string.Empty;
+            result = null;
         }
 
         // Include technical diagnostics & full session log toggle
@@ -173,9 +250,9 @@ public sealed class FeedbackModalController
             UiSystem.Label(ref ui, StringId.Hash("fb_loading_txt"), "Sending feedback...", in lTxt, in world.Assets);
             UiSystem.EndContainer(ref ui);
         }
-        else if (!string.IsNullOrEmpty(_clientValidationError))
+        else if (!string.IsNullOrEmpty(clientValidationError))
         {
-            DrawStatusBanner(ref ui, in world, in assets, isSuccess: false, _clientValidationError);
+            DrawStatusBanner(ref ui, in world, in assets, isSuccess: false, clientValidationError);
         }
         else if (result != null)
         {
@@ -197,7 +274,7 @@ public sealed class FeedbackModalController
         if (UiSystem.Button(ref ui, StringId.Hash("fb_btn_close"), "Close", in closeBtn, in world.Assets))
         {
             hub.FeedbackModalOpen = false;
-            _clientValidationError = string.Empty;
+            ResetTransientStatus();
         }
 
         bool canRetry = result != null && !result.Ok;
@@ -233,7 +310,11 @@ public sealed class FeedbackModalController
         };
         if (!FeedbackClientService.ValidateClientInput(validationProbe, out string valErr))
         {
-            _clientValidationError = valErr;
+            lock (_sync)
+            {
+                _clientValidationError = valErr;
+            }
+
             return;
         }
 
@@ -241,7 +322,7 @@ public sealed class FeedbackModalController
         string? gameVersion = hub.ScreenMode == HubScreenMode.InGame ? hub.PluginHost.ActiveManifest?.Version : null;
 
         string? diagnostics = null;
-        string? logText = null;
+        string? logFilePath = null;
         if (_includeDiagnostics)
         {
             string? gameDiagText = null;
@@ -256,26 +337,15 @@ public sealed class FeedbackModalController
             }
 
             diagnostics = BuildDiagnosticsSafe(hub, gameId, gameVersion, gameDiagText);
-            string sessionLog = ReadSessionLogSafe(hub);
-            if (!string.IsNullOrEmpty(sessionLog))
-            {
-                logText = sessionLog;
-            }
-        }
 
-        var req = new FeedbackSubmissionRequest
-        {
-            Title = title,
-            Description = description,
-            GameId = gameId,
-            GameVersion = gameVersion,
-            HubVersion = HubVersion.Current,
-            Diagnostics = diagnostics,
-            LogText = logText,
-        };
+            // Flush active native logger synchronously on LogicThread (NEVER pass raw LogState* to ThreadPool!)
+            FlushLoggerOnLogicThread();
+            logFilePath = hub.LogFilePath;
+        }
 
         string endpoint = hub.EffectiveFeedbackUrl;
         string appId = hub.EffectiveFeedbackAppId;
+        FeedbackClientService feedbackService = hub.FeedbackService;
 
         lock (_sync)
         {
@@ -289,7 +359,17 @@ public sealed class FeedbackModalController
             _clientValidationError = string.Empty;
         }
 
-        _ = SubmitFeedbackTaskAsync(hub, endpoint, req, appId);
+        // Offload log file I/O and HTTP POST onto ThreadPool with managed strings only (zero LogicThread stall, zero UAF)
+        _ = Task.Run(() => SubmitFeedbackTaskAsync(
+            feedbackService,
+            endpoint,
+            appId,
+            title,
+            description,
+            gameId,
+            gameVersion,
+            diagnostics,
+            logFilePath));
     }
 
     private unsafe string BuildDiagnosticsSafe(
@@ -308,32 +388,92 @@ public sealed class FeedbackModalController
             bgCaptured: hub.LidarDetector.BgCaptured != 0);
     }
 
-    private unsafe string ReadSessionLogSafe(HubRuntimeState hub)
+    private unsafe void FlushLoggerOnLogicThread()
+    {
+        LogState* log = (LogState*)_logPtr;
+        if (log == null)
+        {
+            return;
+        }
+
+        try
+        {
+            LogSystem.Flush(log);
+        }
+        catch
+        {
+        }
+    }
+
+    private static unsafe string ReadSessionLogOffThread(string logFilePath)
     {
         return FeedbackClientService.ReadSessionLogSafe(
-            logFilePath: hub.LogFilePath,
-            activeLog: (LogState*)_logPtr,
+            logFilePath: logFilePath,
+            activeLog: null,
             maxChars: FeedbackClientService.MaxLogTextLength);
     }
 
     private async Task SubmitFeedbackTaskAsync(
-        HubRuntimeState hub,
+        FeedbackClientService feedbackService,
         string endpoint,
-        FeedbackSubmissionRequest req,
-        string appId)
+        string appId,
+        string title,
+        string description,
+        string? gameId,
+        string? gameVersion,
+        string? diagnostics,
+        string? logFilePath)
     {
-        FeedbackSubmitResult res = await hub.FeedbackService
-            .SubmitAsync(endpoint, req, appId, CancellationToken.None)
-            .ConfigureAwait(false);
-
-        lock (_sync)
+        FeedbackSubmitResult? res = null;
+        try
         {
-            _isSubmitting = false;
-            _lastResult = res;
-            if (res.Ok)
+            string? logText = null;
+            if (!string.IsNullOrEmpty(logFilePath))
             {
-                _titleInput = default;
-                _descriptionInput = default;
+                string sessionLog = ReadSessionLogOffThread(logFilePath);
+                if (!string.IsNullOrEmpty(sessionLog))
+                {
+                    logText = sessionLog;
+                }
+            }
+
+            var req = new FeedbackSubmissionRequest
+            {
+                Title = title,
+                Description = description,
+                GameId = gameId,
+                GameVersion = gameVersion,
+                HubVersion = HubVersion.Current,
+                Diagnostics = diagnostics,
+                LogText = logText,
+            };
+
+            res = await feedbackService
+                .SubmitAsync(endpoint, req, appId, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            res = new FeedbackSubmitResult
+            {
+                Ok = false,
+                HttpStatusCode = 0,
+                UserMessage = $"Unexpected error sending feedback: {ex.Message}",
+            };
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _isSubmitting = false;
+                if (res != null)
+                {
+                    _lastResult = res;
+                    if (res.Ok)
+                    {
+                        _clearInputsOnLogicThread = true;
+                    }
+                }
             }
         }
     }

@@ -153,7 +153,9 @@ public sealed class CatalogRefreshService : IDisposable
     private Task<RefreshResult>? _activeTask;
     private HubStateData? _completedStateToConsume;
     private bool _hasUnconsumedCompletion;
+    private bool _refreshInFlight;
     private bool _disposed;
+    private bool _httpDisposed;
 
     public CatalogRefreshService(HttpClient? httpClient = null)
     {
@@ -192,7 +194,7 @@ public sealed class CatalogRefreshService : IDisposable
         {
             lock (_sync)
             {
-                return _activeTask != null && !_activeTask.IsCompleted;
+                return _refreshInFlight || (_activeTask != null && !_activeTask.IsCompleted);
             }
         }
     }
@@ -231,37 +233,62 @@ public sealed class CatalogRefreshService : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(catalogUrl);
         ArgumentNullException.ThrowIfNull(currentState);
 
+        CancellationTokenSource runCts;
+        HubStateData stateCopy;
+
         lock (_sync)
         {
-            if (_activeTask != null && !_activeTask.IsCompleted)
+            if (_disposed || _refreshInFlight)
             {
                 return false;
             }
 
-            _activeCts?.Dispose();
-            _activeCts = new CancellationTokenSource();
-            CancellationToken token = _activeCts.Token;
-            HubStateData stateCopy = currentState.Clone();
+            _refreshInFlight = true;
+            runCts = new CancellationTokenSource();
+            _activeCts = runCts;
+            stateCopy = currentState.Clone();
 
-            PublishSnapshotLocked(new RefreshProgressSnapshot
+            _snapshot = new RefreshProgressSnapshot
             {
                 Phase = RefreshPhase.FetchingManifest,
                 StatusMessage = "Fetching remote game catalog...",
                 OverallProgress01 = 0f,
-            });
-
-            _activeTask = Task.Run(() => RefreshAsyncCore(dataDir, catalogUrl, stateCopy, onProgress: null, token), CancellationToken.None);
-            return true;
+            };
         }
+
+        Task<RefreshResult> task = Task.Run(
+            () => RunRefreshWithLifecycleAsync(dataDir, catalogUrl, stateCopy, onProgress: null, initialSnapshot: null, runCts),
+            CancellationToken.None);
+
+        lock (_sync)
+        {
+            if (ReferenceEquals(_activeCts, runCts))
+            {
+                _activeTask = task;
+            }
+        }
+
+        return true;
     }
 
     public void CancelActiveRefresh()
     {
+        CancellationTokenSource? ctsToCancel;
         lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            ctsToCancel = _activeCts;
+        }
+
+        if (ctsToCancel != null)
         {
             try
             {
-                _activeCts?.Cancel();
+                ctsToCancel.Cancel();
             }
             catch (ObjectDisposedException)
             {
@@ -284,27 +311,101 @@ public sealed class CatalogRefreshService : IDisposable
         ArgumentException.ThrowIfNullOrWhiteSpace(catalogUrl);
         ArgumentNullException.ThrowIfNull(currentState);
 
+        CancellationTokenSource runCts;
+        HubStateData stateCopy;
+        RefreshProgressSnapshot initialSnapshot;
+
         lock (_sync)
         {
-            if (_activeTask != null && !_activeTask.IsCompleted)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            if (_refreshInFlight)
             {
                 throw new InvalidOperationException("A catalog refresh is already in progress.");
             }
 
-            _activeCts?.Dispose();
-            _activeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            CancellationToken linked = _activeCts.Token;
-            HubStateData stateCopy = currentState.Clone();
+            _refreshInFlight = true;
+            runCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _activeCts = runCts;
+            stateCopy = currentState.Clone();
 
-            PublishSnapshotLocked(new RefreshProgressSnapshot
+            initialSnapshot = new RefreshProgressSnapshot
             {
                 Phase = RefreshPhase.FetchingManifest,
                 StatusMessage = "Fetching remote game catalog...",
                 OverallProgress01 = 0f,
-            }, onProgress);
+            };
+            _snapshot = initialSnapshot;
+        }
 
-            _activeTask = RefreshAsyncCore(dataDir, catalogUrl, stateCopy, onProgress, linked);
-            return _activeTask;
+        Task<RefreshResult> task = RunRefreshWithLifecycleAsync(dataDir, catalogUrl, stateCopy, onProgress, initialSnapshot, runCts);
+
+        lock (_sync)
+        {
+            if (ReferenceEquals(_activeCts, runCts))
+            {
+                _activeTask = task;
+            }
+        }
+
+        return task;
+    }
+
+    private async Task<RefreshResult> RunRefreshWithLifecycleAsync(
+        string dataDir,
+        string catalogUrl,
+        HubStateData state,
+        Action<RefreshProgressSnapshot>? onProgress,
+        RefreshProgressSnapshot? initialSnapshot,
+        CancellationTokenSource runCts)
+    {
+        bool disposeHttpNow = false;
+        try
+        {
+            if (initialSnapshot != null)
+            {
+                onProgress?.Invoke(initialSnapshot);
+            }
+
+            return await RefreshAsyncCore(dataDir, catalogUrl, state, onProgress, runCts.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(_activeCts, runCts))
+                {
+                    _activeCts = null;
+                }
+
+                _activeTask = null;
+                _refreshInFlight = false;
+
+                if (_disposed && _ownsHttpClient && !_httpDisposed)
+                {
+                    _httpDisposed = true;
+                    disposeHttpNow = true;
+                }
+            }
+
+            try
+            {
+                runCts.Dispose();
+            }
+            catch
+            {
+            }
+
+            if (disposeHttpNow)
+            {
+                try
+                {
+                    _http.Dispose();
+                }
+                catch
+                {
+                }
+            }
         }
     }
 
@@ -319,13 +420,6 @@ public sealed class CatalogRefreshService : IDisposable
         string tmpDir = HubStateStorage.GetTmpDir(dataDir);
         string stagingDir = HubStateStorage.GetStagingDir(dataDir);
 
-        Directory.CreateDirectory(dataDir);
-        Directory.CreateDirectory(gamesDir);
-        Directory.CreateDirectory(tmpDir);
-        Directory.CreateDirectory(stagingDir);
-
-        HubStateStorage.WriteRefreshLock(dataDir);
-
         var items = Array.Empty<GameRefreshItemStatus>();
         int installedCount = 0;
         int upToDateCount = 0;
@@ -334,6 +428,13 @@ public sealed class CatalogRefreshService : IDisposable
 
         try
         {
+            Directory.CreateDirectory(dataDir);
+            Directory.CreateDirectory(gamesDir);
+            Directory.CreateDirectory(tmpDir);
+            Directory.CreateDirectory(stagingDir);
+
+            HubStateStorage.WriteRefreshLock(dataDir);
+
             PublishSnapshot(new RefreshProgressSnapshot
             {
                 Phase = RefreshPhase.FetchingManifest,
@@ -446,7 +547,7 @@ public sealed class CatalogRefreshService : IDisposable
                 string zipTmpPath = Path.Combine(tmpDir, entry.Id + ".zip.tmp");
                 string gameStagingDir = Path.Combine(stagingDir, entry.Id);
                 string finalGameDir = Path.Combine(gamesDir, entry.Id);
-                string oldGameDir = finalGameDir + HubStateStorage.OldSuffix;
+                string oldGameDir = finalGameDir + HubStateStorage.OldSuffix + "." + Guid.NewGuid().ToString("N").Substring(0, 8);
 
                 try
                 {
@@ -609,6 +710,19 @@ public sealed class CatalogRefreshService : IDisposable
                             $"Extracted game.json id '{gameManifest.Id}' does not match catalog id '{entry.Id}'.");
                     }
 
+                    if (!IsValidEntryType(gameManifest.EntryType, out string entryTypeErr))
+                    {
+                        throw new InvalidDataException(
+                            $"Extracted game.json has invalid entryType for '{entry.Id}': {entryTypeErr}");
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(gameManifest.Thumbnail) &&
+                        !TryResolveSafeRelativePath(gameStagingDir, gameManifest.Thumbnail, out _, out _))
+                    {
+                        throw new InvalidDataException(
+                            $"Extracted game.json has unsafe thumbnail path '{gameManifest.Thumbnail}'.");
+                    }
+
                     if (!TryResolveEntryDllRelativePath(gameStagingDir, gameManifest, out string entryDllRel, out long entryDllSize))
                     {
                         throw new InvalidDataException(
@@ -625,13 +739,11 @@ public sealed class CatalogRefreshService : IDisposable
                         string resolvedThumbUrl = ResolveRelativeUrl(catalogUrl, entry.ThumbnailUrl);
                         thumbnailRelPath = await TryRefreshCatalogThumbnailAsync(resolvedThumbUrl, dataDir, entry.Id, gameStagingDir, ct).ConfigureAwait(false);
                     }
-                    else if (!string.IsNullOrWhiteSpace(gameManifest.Thumbnail))
+                    else if (!string.IsNullOrWhiteSpace(gameManifest.Thumbnail) &&
+                             TryResolveSafeRelativePath(gameStagingDir, gameManifest.Thumbnail, out string candidate, out string normThumbRel) &&
+                             File.Exists(candidate))
                     {
-                        string candidate = Path.Combine(gameStagingDir, gameManifest.Thumbnail);
-                        if (File.Exists(candidate))
-                        {
-                            thumbnailRelPath = gameManifest.Thumbnail.Replace('\\', '/');
-                        }
+                        thumbnailRelPath = normThumbRel;
                     }
 
                     // Atomic swap: final -> .old, staging -> final, delete .old
@@ -980,6 +1092,244 @@ public sealed class CatalogRefreshService : IDisposable
         }
     }
 
+    /// <summary>
+    /// Strictly validates a CLR type / assembly-qualified <c>entryType</c> specification.
+    /// Rejects path separators (<c>/</c>, <c>\</c>), drive/colon syntax (<c>:</c>), traversal (<c>..</c>),
+    /// UNC prefixes, NUL bytes, and any characters outside valid CLR identifier / assembly name syntax.
+    /// </summary>
+    public static bool IsValidEntryType(string? entryType, out string error)
+    {
+        if (string.IsNullOrWhiteSpace(entryType))
+        {
+            error = "entryType is required.";
+            return false;
+        }
+
+        string trimmed = entryType.Trim();
+        if (trimmed.Length > 512)
+        {
+            error = "entryType exceeds maximum allowed length.";
+            return false;
+        }
+
+        if (trimmed.IndexOf('\0') >= 0 ||
+            trimmed.IndexOf('/') >= 0 ||
+            trimmed.IndexOf('\\') >= 0 ||
+            trimmed.IndexOf(':') >= 0 ||
+            trimmed.Contains("..", StringComparison.Ordinal))
+        {
+            error = "entryType contains forbidden path or control characters.";
+            return false;
+        }
+
+        int firstComma = trimmed.IndexOf(',');
+        string typePart = firstComma >= 0 ? trimmed.Substring(0, firstComma).Trim() : trimmed;
+        if (!IsValidClrTypeName(typePart))
+        {
+            error = $"entryType '{typePart}' is not a valid CLR type identifier.";
+            return false;
+        }
+
+        if (firstComma >= 0)
+        {
+            string rest = trimmed.Substring(firstComma + 1).Trim();
+            int secondComma = rest.IndexOf(',');
+            string asmName = secondComma >= 0 ? rest.Substring(0, secondComma).Trim() : rest;
+            if (!IsSafeAssemblyFileStem(asmName))
+            {
+                error = $"entryType assembly name '{asmName}' is not a valid assembly identifier.";
+                return false;
+            }
+
+            if (secondComma >= 0)
+            {
+                string attrs = rest.Substring(secondComma + 1);
+                for (int i = 0; i < attrs.Length; i++)
+                {
+                    char c = attrs[i];
+                    bool ok = char.IsLetterOrDigit(c) || c == '.' || c == '_' || c == '-' || c == '=' || c == ',' || c == ' ';
+                    if (!ok)
+                    {
+                        error = "entryType assembly metadata contains invalid characters.";
+                        return false;
+                    }
+                }
+            }
+        }
+
+        error = string.Empty;
+        return true;
+    }
+
+    private static bool IsValidClrTypeName(string typeName)
+    {
+        if (string.IsNullOrEmpty(typeName) || typeName[0] == '.' || typeName[^1] == '.' || typeName[0] == '+' || typeName[^1] == '+')
+        {
+            return false;
+        }
+
+        bool expectSegmentStart = true;
+        for (int i = 0; i < typeName.Length; i++)
+        {
+            char c = typeName[i];
+            if (c == '.' || c == '+')
+            {
+                if (expectSegmentStart)
+                {
+                    return false;
+                }
+
+                expectSegmentStart = true;
+                continue;
+            }
+
+            if (expectSegmentStart)
+            {
+                if (!char.IsLetter(c) && c != '_')
+                {
+                    return false;
+                }
+
+                expectSegmentStart = false;
+            }
+            else
+            {
+                if (!char.IsLetterOrDigit(c) && c != '_' && c != '`')
+                {
+                    return false;
+                }
+            }
+        }
+
+        return !expectSegmentStart;
+    }
+
+    private static bool IsSafeAssemblyFileStem(string? stem)
+    {
+        if (string.IsNullOrWhiteSpace(stem) || stem.Length > 128)
+        {
+            return false;
+        }
+
+        if (stem == "." || stem == ".." || stem.StartsWith('.') || stem.EndsWith('.') || stem.Contains("..", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (int i = 0; i < stem.Length; i++)
+        {
+            char c = stem[i];
+            bool ok = char.IsLetterOrDigit(c) || c == '_' || c == '-' || c == '.';
+            if (!ok)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Verifies that <paramref name="candidatePath"/> resolves strictly inside <paramref name="rootDir"/>
+    /// (canonicalized via <see cref="Path.GetFullPath(string)"/> with trailing separator check).
+    /// </summary>
+    public static bool IsPathStrictlyInsideDirectory(string rootDir, string candidatePath)
+    {
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        if (candidatePath.IndexOf('\0') >= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            string canonicalRoot = Path.GetFullPath(rootDir);
+            if (!canonicalRoot.EndsWith(Path.DirectorySeparatorChar))
+            {
+                canonicalRoot += Path.DirectorySeparatorChar;
+            }
+
+            string canonicalCandidate = Path.GetFullPath(candidatePath);
+            StringComparison pathComp = OperatingSystem.IsLinux()
+                ? StringComparison.Ordinal
+                : StringComparison.OrdinalIgnoreCase;
+
+            return canonicalCandidate.Length > canonicalRoot.Length &&
+                   canonicalCandidate.StartsWith(canonicalRoot, pathComp);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Validates and resolves a relative subpath strictly inside <paramref name="rootDir"/>, rejecting
+    /// NUL bytes, rooted/drive/UNC paths, <c>.</c>/<c>..</c> segments, and canonicalized escapes.
+    /// </summary>
+    public static bool TryResolveSafeRelativePath(
+        string rootDir,
+        string? relativePath,
+        out string fullPath,
+        out string normalizedRelative)
+    {
+        fullPath = string.Empty;
+        normalizedRelative = string.Empty;
+
+        if (string.IsNullOrWhiteSpace(rootDir) || string.IsNullOrWhiteSpace(relativePath))
+        {
+            return false;
+        }
+
+        string trimmed = relativePath.Trim();
+        if (trimmed.IndexOf('\0') >= 0 ||
+            trimmed.StartsWith('/') ||
+            trimmed.StartsWith('\\') ||
+            trimmed.Contains(':') ||
+            Path.IsPathRooted(trimmed))
+        {
+            return false;
+        }
+
+        string normalized = trimmed.Replace('\\', '/');
+        string[] segments = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < segments.Length; i++)
+        {
+            if (segments[i] == "." || segments[i] == "..")
+            {
+                return false;
+            }
+        }
+
+        string rebuilt = string.Join('/', segments);
+        try
+        {
+            string combined = Path.Combine(Path.GetFullPath(rootDir), rebuilt.Replace('/', Path.DirectorySeparatorChar));
+            string canonicalCandidate = Path.GetFullPath(combined);
+            if (!IsPathStrictlyInsideDirectory(rootDir, canonicalCandidate))
+            {
+                return false;
+            }
+
+            fullPath = canonicalCandidate;
+            normalizedRelative = rebuilt;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public static bool TryResolveEntryDllRelativePath(
         string gameRootDir,
         SensorGameManifest manifest,
@@ -989,6 +1339,11 @@ public sealed class CatalogRefreshService : IDisposable
     {
         relativePath = string.Empty;
         sizeBytes = 0;
+
+        if (manifest == null || !IsValidEntryType(manifest.EntryType, out _))
+        {
+            return false;
+        }
 
         if (!Directory.Exists(gameRootDir))
         {
@@ -1033,6 +1388,11 @@ public sealed class CatalogRefreshService : IDisposable
         relativePath = string.Empty;
         sizeBytes = 0;
 
+        if (!IsValidEntryType(manifest.EntryType, out _))
+        {
+            return false;
+        }
+
         // 1. Assembly-qualified entryType: "Namespace.Class, MyGameAssembly"
         int commaIdx = manifest.EntryType.IndexOf(',');
         if (commaIdx > 0 && commaIdx + 1 < manifest.EntryType.Length)
@@ -1044,10 +1404,12 @@ public sealed class CatalogRefreshService : IDisposable
                 asmName = asmName.Substring(0, secondComma).Trim();
             }
 
-            if (!string.IsNullOrEmpty(asmName))
+            if (IsSafeAssemblyFileStem(asmName))
             {
                 string candidate = Path.Combine(searchDir, asmName + ".dll");
-                if (File.Exists(candidate))
+                if (IsPathStrictlyInsideDirectory(searchDir, candidate) &&
+                    IsPathStrictlyInsideDirectory(gameRootDir, candidate) &&
+                    File.Exists(candidate))
                 {
                     long len = new FileInfo(candidate).Length;
                     if (len > 0)
@@ -1061,15 +1423,20 @@ public sealed class CatalogRefreshService : IDisposable
         }
 
         // 2. Match <id>.dll or PascalCase namespace stem
-        string byId = Path.Combine(searchDir, manifest.Id + ".dll");
-        if (File.Exists(byId))
+        if (IsSafeAssemblyFileStem(manifest.Id))
         {
-            long len = new FileInfo(byId).Length;
-            if (len > 0)
+            string byId = Path.Combine(searchDir, manifest.Id + ".dll");
+            if (IsPathStrictlyInsideDirectory(searchDir, byId) &&
+                IsPathStrictlyInsideDirectory(gameRootDir, byId) &&
+                File.Exists(byId))
             {
-                relativePath = Path.GetRelativePath(gameRootDir, byId).Replace('\\', '/');
-                sizeBytes = len;
-                return true;
+                long len = new FileInfo(byId).Length;
+                if (len > 0)
+                {
+                    relativePath = Path.GetRelativePath(gameRootDir, byId).Replace('\\', '/');
+                    sizeBytes = len;
+                    return true;
+                }
             }
         }
 
@@ -1077,15 +1444,20 @@ public sealed class CatalogRefreshService : IDisposable
         if (dotIdx > 0)
         {
             string nsStem = manifest.EntryType.Substring(0, dotIdx).Trim();
-            string byNs = Path.Combine(searchDir, nsStem + ".dll");
-            if (File.Exists(byNs))
+            if (IsSafeAssemblyFileStem(nsStem))
             {
-                long len = new FileInfo(byNs).Length;
-                if (len > 0)
+                string byNs = Path.Combine(searchDir, nsStem + ".dll");
+                if (IsPathStrictlyInsideDirectory(searchDir, byNs) &&
+                    IsPathStrictlyInsideDirectory(gameRootDir, byNs) &&
+                    File.Exists(byNs))
                 {
-                    relativePath = Path.GetRelativePath(gameRootDir, byNs).Replace('\\', '/');
-                    sizeBytes = len;
-                    return true;
+                    long len = new FileInfo(byNs).Length;
+                    if (len > 0)
+                    {
+                        relativePath = Path.GetRelativePath(gameRootDir, byNs).Replace('\\', '/');
+                        sizeBytes = len;
+                        return true;
+                    }
                 }
             }
         }
@@ -1095,6 +1467,11 @@ public sealed class CatalogRefreshService : IDisposable
         Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < dlls.Length; i++)
         {
+            if (!IsPathStrictlyInsideDirectory(gameRootDir, dlls[i]))
+            {
+                continue;
+            }
+
             string stem = Path.GetFileNameWithoutExtension(dlls[i]);
             if (s_hostAssemblyNames.Contains(stem) ||
                 stem.StartsWith("System.", StringComparison.OrdinalIgnoreCase) ||
@@ -1359,13 +1736,9 @@ public sealed class CatalogRefreshService : IDisposable
     {
         lock (_sync)
         {
-            PublishSnapshotLocked(snapshot, callback);
+            _snapshot = snapshot;
         }
-    }
 
-    private void PublishSnapshotLocked(RefreshProgressSnapshot snapshot, Action<RefreshProgressSnapshot>? callback = null)
-    {
-        _snapshot = snapshot;
         callback?.Invoke(snapshot);
     }
 
@@ -1465,22 +1838,45 @@ public sealed class CatalogRefreshService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
-        {
-            return;
-        }
+        CancellationTokenSource? ctsToCancel = null;
+        bool disposeHttpNow = false;
 
-        _disposed = true;
-        CancelActiveRefresh();
         lock (_sync)
         {
-            _activeCts?.Dispose();
-            _activeCts = null;
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            ctsToCancel = _activeCts;
+            if (!_refreshInFlight && _ownsHttpClient && !_httpDisposed)
+            {
+                _httpDisposed = true;
+                disposeHttpNow = true;
+            }
         }
 
-        if (_ownsHttpClient)
+        if (ctsToCancel != null)
         {
-            _http.Dispose();
+            try
+            {
+                ctsToCancel.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        if (disposeHttpNow)
+        {
+            try
+            {
+                _http.Dispose();
+            }
+            catch
+            {
+            }
         }
     }
 }

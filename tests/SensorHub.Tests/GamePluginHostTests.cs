@@ -1,10 +1,13 @@
 using System;
 using System.IO;
+using BringEngine.Assets.Bundles;
 using BringEngine.Audio;
+using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering;
+using BringEngine.Simulation.Scenes;
 using BringEngine.Simulation.World;
 using SensorGame.Sdk.Contracts;
 using SensorGame.Sdk.Debug;
@@ -128,6 +131,118 @@ public sealed class FaultingSensorGamePlugin : ISensorGamePlugin
 
     public int WriteDiagnostics(Span<char> destination) => 0;
 
+    public void Shutdown(in SensorGameHostContext host) { }
+}
+
+public sealed class AudioLeakingFailInitPlugin : ISensorGamePlugin
+{
+    public SensorGameManifest GetMetadata() => new SensorGameManifest
+    {
+        Id = "audio-fail-init",
+        Name = "Audio Fail Init",
+        Version = "0.1.0",
+        Description = "Loads PCM audio clips then returns false from Initialize without unloading them",
+        EntryType = typeof(AudioLeakingFailInitPlugin).FullName + ", AudioFailInit",
+        MinHubVersion = "0.1.0",
+    };
+
+    public unsafe bool Initialize(in SensorGameHostContext host, string gameRootDir)
+    {
+        if (host.Audio != null)
+        {
+            float[] samples = new float[2048 * 2];
+            fixed (float* ptr = samples)
+            {
+                AudioSystem.CreateClipFromPcm(host.Audio, ptr, 2048, 2, 48000, StringId.Hash("leak_clip_1"));
+                AudioSystem.CreateClipFromPcm(host.Audio, ptr, 2048, 2, 48000, StringId.Hash("leak_clip_2"));
+                AudioSystem.CreateClipFromPcm(host.Audio, ptr, 2048, 2, 48000, StringId.Hash("leak_clip_3"));
+            }
+        }
+
+        // Simulate failure after loading clips (like TargetPop failing SceneSystem.LoadScene after loading 7 SFX)
+        return false;
+    }
+
+    public void StepFixed(in SensorGameFrameInput input, float dt) { }
+    public void ViewSync(in SensorGameHostContext host, float alpha) { }
+    public void ExtractRender(in SensorGameHostContext host, float alpha) { }
+    public bool TryGetMetric(ReadOnlySpan<char> field, out double value) { value = 0; return false; }
+    public int WriteDiagnostics(Span<char> destination) => 0;
+    public void Shutdown(in SensorGameHostContext host) { /* Intentionally does NOT unload clips */ }
+}
+
+public sealed unsafe class ThrowingMultiScenePlugin : ISensorGamePlugin
+{
+    public SensorGameManifest GetMetadata() => new SensorGameManifest
+    {
+        Id = "throwing-multi-scene",
+        Name = "Throwing Multi Scene",
+        Version = "0.1.0",
+        Description = "Loads 2 additive scenes + bundle where scene 2 OnUnload throws",
+        EntryType = typeof(ThrowingMultiScenePlugin).FullName + ", ThrowingMultiScene",
+        MinHubVersion = "0.1.0",
+    };
+
+    private static void LoadBundle(ref BundleLoadContext ctx)
+    {
+        _ = ctx.BundleArena->Alloc<byte>(4096, 16);
+    }
+
+    private static void LoadSceneNormal(ref SceneContext ctx)
+    {
+        _ = ctx.SceneArena->Alloc<byte>(8192, 16);
+        EntitySystem.Spawn(ref ctx.WorldRef.Entities, ctx.Scene);
+    }
+
+    private static void UnloadSceneThrows(ref SceneContext ctx)
+    {
+        throw new InvalidOperationException("Simulated throwing scene OnUnload.");
+    }
+
+    public bool Initialize(in SensorGameHostContext host, string gameRootDir)
+    {
+        if (host.Scenes == null || host.Bundles == null || host.Allocators == null ||
+            host.World == null || host.EngineAllocators == null)
+        {
+            return false;
+        }
+
+        BundleId bundle = BundleSystem.Register(
+            ref *host.Bundles,
+            "shared_test_bundle",
+            arenaCapacityBytes: 64 * 1024,
+            loaderFunc: &LoadBundle);
+
+        ReadOnlySpan<BundleId> reqBundles = stackalloc BundleId[] { bundle };
+
+        SceneSystem.RegisterScene(
+            ref *host.Scenes,
+            ref host.Allocators->Persistent,
+            "scene_one",
+            reqBundles,
+            sceneArenaBytes: 64 * 1024,
+            onLoad: &LoadSceneNormal,
+            onUnload: null);
+
+        SceneSystem.RegisterScene(
+            ref *host.Scenes,
+            ref host.Allocators->Persistent,
+            "scene_two_throws",
+            reqBundles,
+            sceneArenaBytes: 64 * 1024,
+            onLoad: &LoadSceneNormal,
+            onUnload: &UnloadSceneThrows);
+
+        SceneSystem.LoadScene(ref *host.Scenes, ref *host.World, ref *host.EngineAllocators, ref *host.Bundles, StringId.Hash("scene_one"), SceneLoadMode.Single);
+        SceneSystem.LoadScene(ref *host.Scenes, ref *host.World, ref *host.EngineAllocators, ref *host.Bundles, StringId.Hash("scene_two_throws"), SceneLoadMode.Additive);
+        return true;
+    }
+
+    public void StepFixed(in SensorGameFrameInput input, float dt) { }
+    public void ViewSync(in SensorGameHostContext host, float alpha) { }
+    public void ExtractRender(in SensorGameHostContext host, float alpha) { }
+    public bool TryGetMetric(ReadOnlySpan<char> field, out double value) { value = 0; return false; }
+    public int WriteDiagnostics(Span<char> destination) => 0;
     public void Shutdown(in SensorGameHostContext host) { }
 }
 
@@ -483,5 +598,312 @@ public sealed class GamePluginHostTests : IDisposable
 
         Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
         Assert.Equal(0, NativeMemoryTracker.LiveBlocks);
+    }
+
+    [Fact]
+    public unsafe void Core3_FailedInitializeWithAudioClips_UnloadsGameClipsAndLeaksZeroBytesBeforeAudioStop()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        string dataDir = Path.Combine(_tempRoot, "core3_audio_fail");
+        string gameDir = CreateTestPluginDir(dataDir, "audio-fail-init", typeof(AudioLeakingFailInitPlugin), "AudioFailInit.dll");
+
+        var engAlloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024);
+        AudioConfig audioCfg = AudioConfig.Headless;
+        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg);
+        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 256, maxParticles: 256);
+        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+        *engCtx = new EngineContext { World = world, Allocators = &engAlloc, Assets = &world->Assets, Audio = audio, IsHeadless = 1 };
+        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+        *winState = WindowState.FromHeadless(1280, 720);
+
+        var hostTemplate = new SensorGameHostContext
+        {
+            Engine = engCtx,
+            Window = winState,
+            Assets = &world->Assets,
+            Audio = audio,
+            RenderConfig = RenderConfig.Default(1280, 720, headless: true),
+            Calibration = WallCalibration.Default(),
+            RuntimeFlags = HubRuntimeFlags.Default(),
+        };
+
+        try
+        {
+            Assert.Equal(0, audio->LoadedClipCount);
+            ulong liveBytesBeforeLoad = (ulong)NativeMemoryTracker.LiveBytes;
+
+            using var pluginHost = new GamePluginHost(dataDir);
+            bool loaded = pluginHost.LoadGame(gameDir, in hostTemplate, pipeline: null, out string err);
+            Assert.False(loaded);
+            Assert.NotEmpty(err);
+            Assert.False(pluginHost.HasActiveGame);
+
+            // CRITICAL CORE-3 ASSERTION: BEFORE AudioSystem.Stop, LoadedClipCount MUST be 0 and LiveBytes delta MUST be 0!
+            Assert.Equal(0, audio->LoadedClipCount);
+            Assert.Equal(liveBytesBeforeLoad, (ulong)NativeMemoryTracker.LiveBytes);
+
+            // Pre-existing Hub clip is PRESERVED while game's leaked clips are still unloaded!
+            float[] hubPcm = new float[512 * 2];
+            AudioClipHandle hubClip;
+            fixed (float* p = hubPcm)
+            {
+                hubClip = AudioSystem.CreateClipFromPcm(audio, p, 512, 2, 48000, StringId.Hash("hub_ui_click"));
+            }
+
+            Assert.True(hubClip.IsValid);
+            Assert.Equal(1, audio->LoadedClipCount);
+            ulong bytesWithHubClip = (ulong)NativeMemoryTracker.LiveBytes;
+
+            Assert.False(pluginHost.LoadGame(gameDir, in hostTemplate, pipeline: null, out _));
+            Assert.Equal(1, audio->LoadedClipCount);
+            Assert.Equal(bytesWithHubClip, (ulong)NativeMemoryTracker.LiveBytes);
+
+            Assert.True(AudioSystem.UnloadClip(audio, hubClip));
+            Assert.Equal(0, audio->LoadedClipCount);
+        }
+        finally
+        {
+            AudioSystem.Stop(audio);
+            engAlloc.Dispose();
+        }
+
+        Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
+        Assert.Equal(0, NativeMemoryTracker.LiveBlocks);
+    }
+
+    [Fact]
+    public unsafe void Core4_MultiSceneThrowingOnUnload_LeaksZeroNativeBytes()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        string dataDir = Path.Combine(_tempRoot, "core4_throwing_scenes");
+        string gameDir = CreateTestPluginDir(dataDir, "throwing-multi-scene", typeof(ThrowingMultiScenePlugin), "ThrowingMultiScene.dll");
+
+        var engAlloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024);
+        AudioConfig audioCfg = AudioConfig.Headless;
+        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg);
+        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 256, maxParticles: 256);
+        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+        *engCtx = new EngineContext { World = world, Allocators = &engAlloc, Assets = &world->Assets, Audio = audio, IsHeadless = 1 };
+        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+        *winState = WindowState.FromHeadless(1280, 720);
+
+        var hostTemplate = new SensorGameHostContext
+        {
+            Engine = engCtx,
+            Window = winState,
+            Assets = &world->Assets,
+            Audio = audio,
+            RenderConfig = RenderConfig.Default(1280, 720, headless: true),
+            Calibration = WallCalibration.Default(),
+            RuntimeFlags = HubRuntimeFlags.Default(),
+        };
+
+        try
+        {
+            using var pluginHost = new GamePluginHost(dataDir);
+            Assert.True(pluginHost.LoadGame(gameDir, in hostTemplate, pipeline: null, out string err), err);
+            Assert.Equal(2, pluginHost.ActiveScenes->ActiveCount);
+            Assert.Equal(2, world->Entities.AliveCount);
+
+            // Scene 2 OnUnload throws, yet Scene 1 + Bundle MUST still be unloaded with 0 orphaned entities and 0 native leaks!
+            bool reclaimed = pluginHost.UnloadActiveGame(in hostTemplate, pipeline: null, waitForGcCollect: true);
+            Assert.True(reclaimed);
+            Assert.Equal(0, pluginHost.LiveUnloadingContextCount);
+            Assert.Equal(0, world->Entities.AliveCount);
+        }
+        finally
+        {
+            AudioSystem.Stop(audio);
+            engAlloc.Dispose();
+        }
+
+        Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
+        Assert.Equal(0, NativeMemoryTracker.LiveBlocks);
+    }
+
+    [Fact]
+    public unsafe void Core4_DisposeWhileGameActiveAfterEngineAllocatorsDisposed_NoUafAndZeroNativeLeaks()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        string dataDir = Path.Combine(_tempRoot, "core4_dispose_active");
+        string gameDir = CreateTestPluginDir(dataDir, "throwing-multi-scene", typeof(ThrowingMultiScenePlugin), "ThrowingMultiScene.dll");
+
+        var engAlloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024);
+        AudioConfig audioCfg = AudioConfig.Headless;
+        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg);
+        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 256, maxParticles: 256);
+        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+        *engCtx = new EngineContext { World = world, Allocators = &engAlloc, Assets = &world->Assets, Audio = audio, IsHeadless = 1 };
+        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+        *winState = WindowState.FromHeadless(1280, 720);
+
+        var hostTemplate = new SensorGameHostContext
+        {
+            Engine = engCtx,
+            Window = winState,
+            Assets = &world->Assets,
+            Audio = audio,
+            RenderConfig = RenderConfig.Default(1280, 720, headless: true),
+            Calibration = WallCalibration.Default(),
+            RuntimeFlags = HubRuntimeFlags.Default(),
+        };
+
+        var pluginHost = new GamePluginHost(dataDir);
+        try
+        {
+            Assert.True(pluginHost.LoadGame(gameDir, in hostTemplate, pipeline: null, out string err), err);
+            Assert.True(pluginHost.HasActiveGame);
+        }
+        finally
+        {
+            // Intentionally tear down audio & engAlloc BEFORE pluginHost.Dispose() to prove zero World*/EngineAllocators* UAF!
+            AudioSystem.Stop(audio);
+            engAlloc.Dispose();
+            pluginHost.Dispose();
+        }
+
+        Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
+        Assert.Equal(0, NativeMemoryTracker.LiveBlocks);
+    }
+
+    [Fact]
+    public unsafe void Core4AndCore8_TwoCycleCollectibleAlcLoadUnload_ReclaimsAllAlcsAndBeginGameFrameResetsOnce()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        string dataDir = Path.Combine(_tempRoot, "core4_two_cycle_alc");
+        string gameDir = CreateTestPluginDir(dataDir, "mock-wall-game", typeof(MockSensorGamePlugin), "MockWallGame.dll");
+
+        var engAlloc = EngineAllocators.Create(8 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024, 2 * 1024 * 1024);
+        AudioConfig audioCfg = AudioConfig.Headless;
+        AudioState* audio = AudioSystem.Start(ref engAlloc.Persistent, in audioCfg);
+        EngineWorld* world = engAlloc.Persistent.Alloc<EngineWorld>(1, 64);
+        *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 256, maxParticles: 256);
+        EngineContext* engCtx = engAlloc.Persistent.Alloc<EngineContext>(1, 64);
+        *engCtx = new EngineContext { World = world, Allocators = &engAlloc, Assets = &world->Assets, Audio = audio, IsHeadless = 1 };
+        WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
+        *winState = WindowState.FromHeadless(1280, 720);
+
+        var hostTemplate = new SensorGameHostContext
+        {
+            Engine = engCtx,
+            Window = winState,
+            Assets = &world->Assets,
+            Audio = audio,
+            RenderConfig = RenderConfig.Default(1280, 720, headless: true),
+            Calibration = WallCalibration.Default(),
+            RuntimeFlags = HubRuntimeFlags.Default(),
+        };
+
+        try
+        {
+            using var pluginHost = new GamePluginHost(dataDir);
+            for (int cycle = 0; cycle < 2; cycle++)
+            {
+                Assert.True(pluginHost.LoadGame(gameDir, in hostTemplate, pipeline: null, out string err), err);
+
+                // Allocate from game frame arena; verify StepFixed does NOT reset it, while BeginGameFrame DOES!
+                pluginHost.BeginGameFrame();
+                _ = pluginHost.ActiveAllocators->Frame.Alloc<byte>(1024, 16);
+                nuint offsetAfterAlloc = pluginHost.ActiveAllocators->Frame.Offset;
+                Assert.True(offsetAfterAlloc >= 1024);
+
+                var frame = new SensorGameFrameInput
+                {
+                    WallHits = WallHitSpan.Empty,
+                    Calibration = WallCalibration.Default(),
+                    RuntimeFlags = HubRuntimeFlags.Default(),
+                    ViewportWidth = 1280,
+                    ViewportHeight = 720,
+                    HubTick = (ulong)cycle,
+                };
+                pluginHost.StepFixed(in frame, 1f / 60f);
+                Assert.Equal(offsetAfterAlloc, pluginHost.ActiveAllocators->Frame.Offset);
+
+                pluginHost.BeginGameFrame();
+                Assert.Equal((nuint)0, pluginHost.ActiveAllocators->Frame.Offset);
+
+                bool unloaded = pluginHost.UnloadActiveGame(in hostTemplate, pipeline: null, waitForGcCollect: true);
+                Assert.True(unloaded, $"Collectible ALC failed to unload on cycle {cycle}.");
+                Assert.Equal(0, pluginHost.LiveUnloadingContextCount);
+            }
+        }
+        finally
+        {
+            AudioSystem.Stop(audio);
+            engAlloc.Dispose();
+        }
+
+        Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
+        Assert.Equal(0, NativeMemoryTracker.LiveBlocks);
+    }
+
+    [Fact]
+    public unsafe void Core1_LoadGame_RejectsTraversalEntryTypeAndThumbnail()
+    {
+        NativeMemoryTracker.ResetStatsForTest();
+
+        string dataDir = Path.Combine(_tempRoot, "core1_plugin_host");
+        string badEntryDir = Path.Combine(dataDir, "games", "bad-entry");
+        Directory.CreateDirectory(badEntryDir);
+        File.Copy(typeof(MockSensorGamePlugin).Assembly.Location, Path.Combine(badEntryDir, "MockWallGame.dll"), overwrite: true);
+        SensorGameManifest.SaveToFile(Path.Combine(badEntryDir, "game.json"), new SensorGameManifest
+        {
+            Id = "bad-entry",
+            Name = "Bad Entry",
+            Version = "0.1.0",
+            EntryType = "Mock.Plugin, ..\\..\\evil",
+            MinHubVersion = "0.1.0",
+        });
+
+        string badThumbDir = Path.Combine(dataDir, "games", "bad-thumb");
+        Directory.CreateDirectory(badThumbDir);
+        File.Copy(typeof(MockSensorGamePlugin).Assembly.Location, Path.Combine(badThumbDir, "MockWallGame.dll"), overwrite: true);
+        SensorGameManifest.SaveToFile(Path.Combine(badThumbDir, "game.json"), new SensorGameManifest
+        {
+            Id = "bad-thumb",
+            Name = "Bad Thumb",
+            Version = "0.1.0",
+            EntryType = $"{typeof(MockSensorGamePlugin).FullName}, MockWallGame",
+            Thumbnail = "../outside.png",
+            MinHubVersion = "0.1.0",
+        });
+
+        var hostTemplate = default(SensorGameHostContext);
+        using var pluginHost = new GamePluginHost(dataDir);
+
+        Assert.False(pluginHost.LoadGame(badEntryDir, in hostTemplate, pipeline: null, out string err1));
+        Assert.Contains("entryType", err1, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(pluginHost.LoadGame(badThumbDir, in hostTemplate, pipeline: null, out string err2));
+        Assert.Contains("thumbnail", err2, StringComparison.OrdinalIgnoreCase);
+
+        Assert.Equal(0UL, (ulong)NativeMemoryTracker.LiveBytes);
+    }
+
+    private static string CreateTestPluginDir(string dataDir, string gameId, Type pluginType, string dllFileName)
+    {
+        string gameDir = Path.Combine(dataDir, "games", gameId);
+        Directory.CreateDirectory(gameDir);
+        File.Copy(pluginType.Assembly.Location, Path.Combine(gameDir, dllFileName), overwrite: true);
+
+        string asmStem = Path.GetFileNameWithoutExtension(dllFileName);
+        SensorGameManifest.SaveToFile(Path.Combine(gameDir, "game.json"), new SensorGameManifest
+        {
+            Id = gameId,
+            Name = gameId,
+            Version = "0.1.0",
+            Description = "Regression test plugin",
+            EntryType = $"{pluginType.FullName}, {asmStem}",
+            MinHubVersion = "0.1.0",
+        });
+
+        return gameDir;
     }
 }

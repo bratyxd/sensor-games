@@ -44,6 +44,9 @@ public sealed unsafe class HubUiController
     private UiContext _ui;
     private CameraHandle _camera;
     private bool _initialized;
+    private int _currentPage;
+
+    public int CurrentPage => _currentPage;
 
     public void Initialize(ref LinearArena persistentArena, ref EngineWorld world, in HubAssets assets)
     {
@@ -143,7 +146,7 @@ public sealed unsafe class HubUiController
 
         DrawTopBar(ref world, hub, in assets, refreshBlocking);
         DrawNoticeBanner(ref world, hub, in assets);
-        DrawGamesGrid(ref world, hub, in assets, uiW, refreshBlocking || refreshModalVisible);
+        DrawGamesGrid(ref world, hub, in assets, uiW, uiH, refreshBlocking || refreshModalVisible);
 
         UiSystem.EndContainer(ref _ui);
 
@@ -270,14 +273,92 @@ public sealed unsafe class HubUiController
         UiSystem.EndContainer(ref _ui);
     }
 
+    /// <summary>
+    /// Computes responsive grid geometry and wall-friendly pagination so every card's PLAY button
+    /// stays fully visible without requiring a mouse scroll wheel.
+    /// </summary>
+    public static void ComputeGridPagination(
+        float uiW,
+        float uiH,
+        bool hasNoticeBanner,
+        int totalGames,
+        int requestedPage,
+        out int columns,
+        out float cardW,
+        out float cardH,
+        out int rowsPerPage,
+        out int pageSize,
+        out int pageCount,
+        out int clampedPage,
+        out int startIndex,
+        out int endIndex)
+    {
+        const float gap = 16f;
+        const float paginationBarH = 52f;
+        const float paginationGap = 12f;
+
+        float contentWidth = MathF.Max(600f, uiW - 58f);
+        columns = Math.Clamp((int)MathF.Floor((contentWidth + gap) / 380f), 2, 4);
+        cardW = MathF.Floor((contentWidth - gap * columns) / columns);
+
+        float frameW = MathF.Max(160f, cardW - 24f);
+        float imgW = MathF.Max(156f, frameW - 4f);
+        float imgH = MathF.Round(imgW * 9f / 16f);
+        cardH = imgH + 4f + 168f;
+
+        // Top bar (74) + root vertical padding (48) + gap (16) [+ optional notice banner (48 + 16)]
+        float topUsed = 48f + 74f + 16f + (hasNoticeBanner ? 64f : 0f);
+        float availH = MathF.Max(cardH + 8f, uiH - topUsed);
+        float innerHNoBar = MathF.Max(cardH, availH - 8f);
+        int rowsNoBar = Math.Max(1, (int)MathF.Floor((innerHNoBar + gap) / (cardH + gap)));
+
+        if (totalGames <= columns * rowsNoBar)
+        {
+            rowsPerPage = rowsNoBar;
+            pageSize = Math.Max(1, columns * rowsPerPage);
+            pageCount = 1;
+            clampedPage = 0;
+            startIndex = 0;
+            endIndex = Math.Max(0, totalGames);
+            return;
+        }
+
+        float innerHWithBar = MathF.Max(cardH, availH - paginationBarH - paginationGap - 8f);
+        rowsPerPage = Math.Max(1, (int)MathF.Floor((innerHWithBar + gap) / (cardH + gap)));
+        pageSize = Math.Max(1, columns * rowsPerPage);
+        pageCount = Math.Max(1, (totalGames + pageSize - 1) / pageSize);
+        clampedPage = Math.Clamp(requestedPage, 0, pageCount - 1);
+        startIndex = clampedPage * pageSize;
+        endIndex = Math.Min(totalGames, startIndex + pageSize);
+    }
+
     private void DrawGamesGrid(
         ref EngineWorld world,
         HubRuntimeState hub,
         in HubAssets assets,
         float uiW,
+        float uiH,
         bool blockLaunching)
     {
         List<InstalledGameRecord> games = hub.GetGamesSnapshot();
+        bool hasBanner = !string.IsNullOrWhiteSpace(hub.NoticeBannerText);
+
+        ComputeGridPagination(
+            uiW,
+            uiH,
+            hasBanner,
+            games.Count,
+            _currentPage,
+            out _,
+            out float cardW,
+            out _,
+            out _,
+            out _,
+            out int pageCount,
+            out int clampedPage,
+            out int startIdx,
+            out int endIdx);
+        _currentPage = clampedPage;
 
         UiStyle scrollStyle = UiStyle.DefaultContainer();
         scrollStyle.Direction = UiLayoutDirection.Column;
@@ -324,11 +405,7 @@ public sealed unsafe class HubUiController
         }
         else
         {
-            // Account for root padding (48px), scroll padding (8px), and UiSystem Grid's wrap check (gridX + gap + cw <= innerW)
-            float contentWidth = MathF.Max(600f, uiW - 58f);
-            float gap = 16f;
-            int columns = Math.Clamp((int)MathF.Floor((contentWidth + gap) / 380f), 2, 4);
-            float cardW = MathF.Floor((contentWidth - gap * columns) / columns);
+            const float gap = 16f;
 
             UiStyle grid = UiStyle.DefaultContainer();
             grid.Direction = UiLayoutDirection.Grid;
@@ -339,7 +416,7 @@ public sealed unsafe class HubUiController
             grid.CrossGap = gap;
             UiSystem.BeginContainer(ref _ui, StringId.Hash("hub_cards_grid"), in grid);
 
-            for (int i = 0; i < games.Count; i++)
+            for (int i = startIdx; i < endIdx; i++)
             {
                 InstalledGameRecord g = games[i];
                 DrawGameCard(ref world, hub, in assets, g, cardW, blockLaunching);
@@ -349,6 +426,45 @@ public sealed unsafe class HubUiController
         }
 
         UiSystem.EndScrollArea(ref _ui);
+
+        // Wall-hittable pagination bar whenever total games exceed a single fully-visible page
+        if (pageCount > 1)
+        {
+            UiStyle pager = UiStyle.DefaultPanel(s_topBarBg);
+            pager.Direction = UiLayoutDirection.Row;
+            pager.Width = UiSize.Percent(1f);
+            pager.Height = UiSize.Fixed(52f);
+            pager.Padding = UiEdges.Symmetric(18f, 4f);
+            pager.Gap = 20f;
+            pager.AlignItems = UiAlign.Center;
+            pager.JustifyContent = UiJustify.Center;
+            ApplyRoundedShader(ref pager, in assets, 10f);
+            UiSystem.BeginContainer(ref _ui, StringId.Hash("hub_pagination_bar"), in pager);
+
+            UiStyle prevBtn = MakeButtonStyle(assets, s_btnSecondary, s_btnSecondaryHover, 156f, 42f, disabled: _currentPage <= 0);
+            if (UiSystem.Button(ref _ui, StringId.Hash("btn_page_prev"), "< Prev", in prevBtn, in world.Assets))
+            {
+                _currentPage = Math.Max(0, _currentPage - 1);
+            }
+
+            UiStyle pageLbl = UiStyle.DefaultLabel(assets.MainFont, 0.40f, ColorF.White);
+            pageLbl.TextAlignH = TextAlignmentH.Center;
+            pageLbl.Width = UiSize.Fixed(260f);
+            UiSystem.Label(
+                ref _ui,
+                StringId.Hash("hub_page_label"),
+                $"Page {_currentPage + 1} / {pageCount}  ({startIdx + 1}-{endIdx} of {games.Count})",
+                in pageLbl,
+                in world.Assets);
+
+            UiStyle nextBtn = MakeButtonStyle(assets, s_btnSecondary, s_btnSecondaryHover, 156f, 42f, disabled: _currentPage >= pageCount - 1);
+            if (UiSystem.Button(ref _ui, StringId.Hash("btn_page_next"), "Next >", in nextBtn, in world.Assets))
+            {
+                _currentPage = Math.Min(pageCount - 1, _currentPage + 1);
+            }
+
+            UiSystem.EndContainer(ref _ui);
+        }
     }
 
     private void DrawGameCard(

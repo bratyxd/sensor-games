@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="$(BringSdkDir)\src\BringEngine\BringEngine.csproj" />
     <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+    <InternalsVisibleTo Include="SensorHub.Tests" />
   </ItemGroup>
 </Project>

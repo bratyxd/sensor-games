@@ -45,10 +45,10 @@ public readonly struct HubThumbnailInfo
 public sealed unsafe class HubThumbnailCache
 {
     public static readonly BundleId HubThumbnailBundleId = BundleId.Create(0xFFFEu, 4000u);
-    public const nuint DefaultArenaBytes = 24 * 1024 * 1024;
+    public const nuint DefaultArenaBytes = 32 * 1024 * 1024;
     private const long MaxThumbnailFileBytes = 16 * 1024 * 1024;
-    private const int MaxCachedWidth = 1280;
-    private const int MaxCachedHeight = 720;
+    public const int MaxCachedWidth = 640;
+    public const int MaxCachedHeight = 360;
 
     private static readonly float[] s_srgbToLinear = BuildSrgbToLinearTable();
 
@@ -726,7 +726,7 @@ public sealed unsafe class HubThumbnailCache
             int w = img.Width;
             int h = img.Height;
 
-            // Clamp huge local images while preserving exact aspect ratio so the 24 MB arena stays roomy
+            // Clamp oversized thumbnails down to card resolution (640x360) preserving exact aspect ratio so 36+ games fit in 32 MiB
             if (w > MaxCachedWidth || h > MaxCachedHeight)
             {
                 float scale = MathF.Min((float)MaxCachedWidth / w, (float)MaxCachedHeight / h);

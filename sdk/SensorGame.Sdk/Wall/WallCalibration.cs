@@ -563,70 +563,135 @@ public static unsafe class WallCalibrationStorage
             float* tempBins = stackalloc float[LidarDetectorState.AngleBins];
 
             var reader = new Utf8JsonReader(jsonSpan, isFinalBlock: true, state: default);
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return false;
+            }
+
             while (reader.Read())
             {
-                if (reader.TokenType != JsonTokenType.PropertyName)
+                if (reader.TokenType == JsonTokenType.EndObject)
                 {
-                    continue;
+                    break;
                 }
 
-                if (reader.ValueTextEquals("mountSide"u8))
+                if (reader.TokenType != JsonTokenType.PropertyName)
                 {
-                    reader.Read();
+                    return false;
+                }
+
+                if (reader.ValueTextEquals("schemaVersion"u8))
+                {
+                    if (!reader.Read() ||
+                        reader.TokenType != JsonTokenType.Number ||
+                        !reader.TryGetInt32(out int schemaVersion) ||
+                        schemaVersion != WallCalibration.SchemaVersion)
+                    {
+                        if (log != null)
+                        {
+                            LogSystem.Warn(log, $"Unsupported shared calibration schemaVersion in {sourceLabel}; expected {WallCalibration.SchemaVersion}.");
+                        }
+
+                        return false;
+                    }
+                }
+                else if (reader.ValueTextEquals("mountSide"u8))
+                {
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.MountSide = (byte)(reader.GetInt32() == 0 ? WallCalibration.MountTop : WallCalibration.MountBottom);
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("centerXMm"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.CenterXMm = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("centerYMm"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.CenterYMm = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("rightX"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.RightX = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("rightY"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.RightY = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("downX"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.DownX = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("downY"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.DownY = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("wallWidthMm"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.WallWidthMm = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("wallHeightMm"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     loaded.WallHeightMm = reader.GetSingle();
                     sawAnyField = true;
                 }
                 else if (reader.ValueTextEquals("comPort"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     string? p = reader.GetString();
                     if (!string.IsNullOrWhiteSpace(p))
                     {
@@ -637,7 +702,11 @@ public static unsafe class WallCalibrationStorage
                 }
                 else if (reader.ValueTextEquals("bgCaptured"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     if (reader.TokenType == JsonTokenType.True || reader.TokenType == JsonTokenType.False)
                     {
                         parsedBgCaptured = reader.GetBoolean();
@@ -650,7 +719,11 @@ public static unsafe class WallCalibrationStorage
                 }
                 else if (reader.ValueTextEquals("bgMinDistMm"u8))
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     if (reader.TokenType == JsonTokenType.StartArray)
                     {
                         int idx = 0;
@@ -686,12 +759,16 @@ public static unsafe class WallCalibrationStorage
                 }
                 else
                 {
-                    reader.Read();
+                    if (!reader.Read())
+                    {
+                        return false;
+                    }
+
                     reader.Skip();
                 }
             }
 
-            if (!sawAnyField)
+            if (reader.TokenType != JsonTokenType.EndObject || reader.Read() || !sawAnyField)
             {
                 return false;
             }
@@ -758,12 +835,28 @@ public static unsafe class WallCalibrationStorage
         in LidarDetectorState lidar,
         LogState* log = null)
     {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
         string? dir = Path.GetDirectoryName(path);
         string tmpPath = path + ".tmp";
         string bakPath = path + ".bak";
 
         try
         {
+            WallCalibration safeCal = cal;
+            WallCalibration.EnsureOrthonormal(ref safeCal);
+
+            if (!float.IsFinite(safeCal.CenterXMm) || !float.IsFinite(safeCal.CenterYMm) ||
+                !float.IsFinite(safeCal.RightX) || !float.IsFinite(safeCal.RightY) ||
+                !float.IsFinite(safeCal.DownX) || !float.IsFinite(safeCal.DownY) ||
+                !float.IsFinite(safeCal.WallWidthMm) || !float.IsFinite(safeCal.WallHeightMm))
+            {
+                safeCal = WallCalibration.Default();
+            }
+
             if (!string.IsNullOrEmpty(dir))
             {
                 Directory.CreateDirectory(dir);
@@ -775,15 +868,15 @@ public static unsafe class WallCalibrationStorage
             {
                 w.WriteStartObject();
                 w.WriteNumber("schemaVersion"u8, WallCalibration.SchemaVersion);
-                w.WriteNumber("mountSide"u8, cal.MountSide);
-                w.WriteNumber("centerXMm"u8, cal.CenterXMm);
-                w.WriteNumber("centerYMm"u8, cal.CenterYMm);
-                w.WriteNumber("rightX"u8, cal.RightX);
-                w.WriteNumber("rightY"u8, cal.RightY);
-                w.WriteNumber("downX"u8, cal.DownX);
-                w.WriteNumber("downY"u8, cal.DownY);
-                w.WriteNumber("wallWidthMm"u8, cal.WallWidthMm);
-                w.WriteNumber("wallHeightMm"u8, cal.WallHeightMm);
+                w.WriteNumber("mountSide"u8, safeCal.MountSide);
+                w.WriteNumber("centerXMm"u8, safeCal.CenterXMm);
+                w.WriteNumber("centerYMm"u8, safeCal.CenterYMm);
+                w.WriteNumber("rightX"u8, safeCal.RightX);
+                w.WriteNumber("rightY"u8, safeCal.RightY);
+                w.WriteNumber("downX"u8, safeCal.DownX);
+                w.WriteNumber("downY"u8, safeCal.DownY);
+                w.WriteNumber("wallWidthMm"u8, safeCal.WallWidthMm);
+                w.WriteNumber("wallHeightMm"u8, safeCal.WallHeightMm);
                 w.WriteString("comPort"u8, comPort.Length > 0 ? comPort.ToString() : "AUTO");
                 w.WriteBoolean("bgCaptured"u8, bgCaptured);
 
@@ -838,13 +931,24 @@ public static unsafe class WallCalibrationStorage
 
             if (log != null)
             {
-                LogSystem.Info(log, $"Saved shared calibration to {path} ({(int)cal.WallWidthMm}x{(int)cal.WallHeightMm}mm, mount={(cal.MountSide == 0 ? "Top" : "Bottom")}, bg={(bgCaptured ? "READY" : "DEFAULT")})");
+                LogSystem.Info(log, $"Saved shared calibration to {path} ({(int)safeCal.WallWidthMm}x{(int)safeCal.WallHeightMm}mm, mount={(safeCal.MountSide == 0 ? "Top" : "Bottom")}, bg={(bgCaptured ? "READY" : "DEFAULT")})");
             }
 
             return true;
         }
         catch (Exception ex)
         {
+            try
+            {
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
+            }
+            catch
+            {
+            }
+
             if (log != null)
             {
                 LogSystem.Warn(log, $"Failed to save shared calibration ({path}): {ex.Message}");

@@ -319,11 +319,12 @@ public static unsafe class TargetPopViewSystems
         v.TitleSubText = RenderComponentSystem.AddText(ref w.RenderComponents, in tsTd);
 
         WallCalibration.WallToCanvas(TargetPopSystems.PlayBtnU.ToFloat(), TargetPopSystems.PlayBtnV.ToFloat(), aspect, out float playX, out float playY);
+        Vec2 playBtnSize = ComputeWallButtonSize(TargetPopSystems.PlayBtnHalfW, TargetPopSystems.PlayBtnHalfH, virtualW, maxW: 440f, maxH: 136f);
         v.PlayBtnEntity = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, v.PlayBtnEntity, new Vec3(playX, playY, 0f));
         SpriteData pbSp = hasPlayBtn
-            ? RenderComponentSystem.SpriteFromRegion(v.PlayBtnEntity, in regPlayBtn, new Vec2(420f, 128f), sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
-            : MakeFallbackSprite(v.PlayBtnEntity, whiteTex, new Vec2(420f, 128f), new ColorF(0.08f, 0.72f, 0.56f, 0.96f), sc, 41);
+            ? RenderComponentSystem.SpriteFromRegion(v.PlayBtnEntity, in regPlayBtn, playBtnSize, sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
+            : MakeFallbackSprite(v.PlayBtnEntity, whiteTex, playBtnSize, new ColorF(0.08f, 0.72f, 0.56f, 0.96f), sc, 41);
         v.PlayBtnSprite = RenderComponentSystem.AddSprite(ref w.RenderComponents, in pbSp);
 
         v.PlayBtnLabelEntity = EntitySystem.Spawn(ref w.Entities, sc);
@@ -332,11 +333,12 @@ public static unsafe class TargetPopViewSystems
         v.PlayBtnLabelText = RenderComponentSystem.AddText(ref w.RenderComponents, in plTd);
 
         WallCalibration.WallToCanvas(TargetPopSystems.KidsBtnU.ToFloat(), TargetPopSystems.KidsBtnV.ToFloat(), aspect, out float kidsX, out float kidsY);
+        Vec2 kidsBtnSize = ComputeWallButtonSize(TargetPopSystems.KidsBtnHalfW, TargetPopSystems.KidsBtnHalfH, virtualW, maxW: 400f, maxH: 92f);
         v.KidsBtnEntity = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, v.KidsBtnEntity, new Vec3(kidsX, kidsY, 0f));
         SpriteData kbSp = hasHud
-            ? RenderComponentSystem.SpriteFromRegion(v.KidsBtnEntity, in regHud, new Vec2(380f, 84f), sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
-            : MakeFallbackSprite(v.KidsBtnEntity, whiteTex, new Vec2(380f, 84f), new ColorF(0.10f, 0.18f, 0.36f, 0.92f), sc, 41);
+            ? RenderComponentSystem.SpriteFromRegion(v.KidsBtnEntity, in regHud, kidsBtnSize, sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
+            : MakeFallbackSprite(v.KidsBtnEntity, whiteTex, kidsBtnSize, new ColorF(0.10f, 0.18f, 0.36f, 0.92f), sc, 41);
         v.KidsBtnSprite = RenderComponentSystem.AddSprite(ref w.RenderComponents, in kbSp);
 
         v.KidsBtnLabelEntity = EntitySystem.Spawn(ref w.Entities, sc);
@@ -367,11 +369,12 @@ public static unsafe class TargetPopViewSystems
         v.OverStatsText = RenderComponentSystem.AddText(ref w.RenderComponents, in osTd);
 
         WallCalibration.WallToCanvas(TargetPopSystems.ReplayBtnU.ToFloat(), TargetPopSystems.ReplayBtnV.ToFloat(), aspect, out float repX, out float repY);
+        Vec2 replayBtnSize = ComputeWallButtonSize(TargetPopSystems.ReplayBtnHalfW, TargetPopSystems.ReplayBtnHalfH, virtualW, maxW: 450f, maxH: 136f);
         v.ReplayBtnEntity = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, v.ReplayBtnEntity, new Vec3(repX, repY, 0f));
         SpriteData rbSp = hasPlayBtn
-            ? RenderComponentSystem.SpriteFromRegion(v.ReplayBtnEntity, in regPlayBtn, new Vec2(430f, 124f), sc, GameLayerMask, overlayOrder: 45, depthTest: 0)
-            : MakeFallbackSprite(v.ReplayBtnEntity, whiteTex, new Vec2(430f, 124f), new ColorF(0.08f, 0.72f, 0.56f, 0.96f), sc, 45);
+            ? RenderComponentSystem.SpriteFromRegion(v.ReplayBtnEntity, in regPlayBtn, replayBtnSize, sc, GameLayerMask, overlayOrder: 45, depthTest: 0)
+            : MakeFallbackSprite(v.ReplayBtnEntity, whiteTex, replayBtnSize, new ColorF(0.08f, 0.72f, 0.56f, 0.96f), sc, 45);
         rbSp.Visible = 0;
         v.ReplayBtnSprite = RenderComponentSystem.AddSprite(ref w.RenderComponents, in rbSp);
 
@@ -478,6 +481,9 @@ public static unsafe class TargetPopViewSystems
         float virtualW)
     {
         bool playing = sim.Mode == TargetPopMode.Playing;
+        // Scale circular target diameter from Min(virtualW, VirtualHeight * 1.5f) so visual rims stay strictly
+        // inside the 3:2 physical circular hitbox on 16:9, 3:2, and 4:3 displays alike.
+        float targetScaleW = MathF.Min(virtualW, VirtualHeight * 1.5f);
         for (int i = 0; i < TargetPopState.MaxTargetSlots; i++)
         {
             ref TargetVisualSlot tv = ref v.TargetVisuals[i];
@@ -526,7 +532,7 @@ public static unsafe class TargetPopViewSystems
             float expireFade = rem < 0.85f ? (0.45f + 0.55f * (rem / 0.85f)) : 1.0f;
 
             // Visual diameter slightly tighter (~92%) than generous physical hitbox so throws feel forgiving
-            float diam = slot.RadiusU.ToFloat() * 2f * virtualW * 0.92f * spawnScale * pulse;
+            float diam = slot.RadiusU.ToFloat() * 2f * targetScaleW * 0.92f * spawnScale * pulse;
             WallCalibration.WallToCanvas(slot.U.ToFloat(), slot.V.ToFloat(), aspect, out float tx, out float ty);
 
             TransformSystem.SetLocalPosition(ref w.Transforms, tv.Entity, new Vec3(tx, ty, 0f));
@@ -554,8 +560,9 @@ public static unsafe class TargetPopViewSystems
             v.LastConsumedEventSeq = writeSeq - TargetPopState.EventRingCapacity;
         }
 
+        // SensorHub already applies AudioSystem.SetMasterVolume / SetMasterMuted on the shared master bus;
+        // pass clean base SFX gain (never multiply by MasterVolume again) and use IsSoundEnabled as a fast skip.
         bool soundOn = host.RuntimeFlags.IsSoundEnabled && host.Audio != null;
-        float masterVol = DetMath.Clamp01(host.RuntimeFlags.MasterVolume);
 
         while (v.LastConsumedEventSeq < writeSeq)
         {
@@ -581,66 +588,66 @@ public static unsafe class TargetPopViewSystems
                     SpawnScorePopup(ref v, ref w, ev.U, ev.V, aspect, ev.Points, ev.Multiplier, isGold, col);
                     v.BorderFlashTimer = isGold ? 0.22f : 0.12f;
 
-                    if (soundOn && masterVol > 0.001f)
+                    if (soundOn)
                     {
                         float comboPitch = DetMath.Clamp(0.96f + ev.Combo * 0.035f, 0.96f, 1.55f);
                         AudioClipHandle clip = isGold ? v.SfxGoldBurst : v.SfxHitPop;
                         if (clip.IsValid)
                         {
-                            AudioSystem.PlayOneShot(host.Audio, clip, volume: 0.90f * masterVol, pitch: isGold ? 1.0f : comboPitch, pan: pan, bus: AudioBus.Sfx);
+                            AudioSystem.PlayOneShot(host.Audio, clip, volume: 0.90f, pitch: isGold ? 1.0f : comboPitch, pan: pan, bus: AudioBus.Sfx);
                         }
                     }
                     break;
                 }
                 case TargetPopEventKind.ComboMilestone:
                 {
-                    if (soundOn && masterVol > 0.001f && v.SfxComboChime.IsValid)
+                    if (soundOn && v.SfxComboChime.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxComboChime, volume: 0.80f * masterVol, pitch: 1.0f + (ev.Multiplier - 2) * 0.08f, pan: 0f, bus: AudioBus.Sfx);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxComboChime, volume: 0.80f, pitch: 1.0f + (ev.Multiplier - 2) * 0.08f, pan: 0f, bus: AudioBus.Sfx);
                     }
                     break;
                 }
                 case TargetPopEventKind.WallMiss:
                 {
                     SpawnRing(ref v, ref w, ev.U, ev.V, isHit: false, 118f, 0.34f, MissBlue);
-                    if (soundOn && masterVol > 0.001f && v.SfxMissThud.IsValid)
+                    if (soundOn && v.SfxMissThud.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxMissThud, volume: 0.55f * masterVol, pitch: 0.95f + v.VisualRng.NextFloat01() * 0.10f, pan: pan, bus: AudioBus.Sfx);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxMissThud, volume: 0.55f, pitch: 0.95f + v.VisualRng.NextFloat01() * 0.10f, pan: pan, bus: AudioBus.Sfx);
                     }
                     break;
                 }
                 case TargetPopEventKind.RoundStarted:
                 {
                     v.BorderFlashTimer = 0.22f;
-                    if (soundOn && masterVol > 0.001f && v.SfxRoundStart.IsValid)
+                    if (soundOn && v.SfxRoundStart.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxRoundStart, volume: 0.85f * masterVol, pitch: 1.0f, pan: 0f, bus: AudioBus.Ui);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxRoundStart, volume: 0.85f, pitch: 1.0f, pan: 0f, bus: AudioBus.Ui);
                     }
                     break;
                 }
                 case TargetPopEventKind.CountdownTick:
                 {
-                    if (soundOn && masterVol > 0.001f && v.SfxCountdownTick.IsValid)
+                    if (soundOn && v.SfxCountdownTick.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxCountdownTick, volume: 0.72f * masterVol, pitch: ev.CountdownSec <= 2 ? 1.18f : 1.0f, pan: 0f, bus: AudioBus.Ui);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxCountdownTick, volume: 0.72f, pitch: ev.CountdownSec <= 2 ? 1.18f : 1.0f, pan: 0f, bus: AudioBus.Ui);
                     }
                     break;
                 }
                 case TargetPopEventKind.RoundEnded:
                 {
                     v.BorderFlashTimer = 0.22f;
-                    if (soundOn && masterVol > 0.001f && v.SfxRoundEnd.IsValid)
+                    if (soundOn && v.SfxRoundEnd.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxRoundEnd, volume: 0.90f * masterVol, pitch: 1.0f, pan: 0f, bus: AudioBus.Ui);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxRoundEnd, volume: 0.90f, pitch: 1.0f, pan: 0f, bus: AudioBus.Ui);
                     }
                     break;
                 }
                 case TargetPopEventKind.KindergartenToggled:
                 {
                     SpawnRing(ref v, ref w, ev.U, ev.V, isHit: true, 150f, 0.34f, CyanGlow);
-                    if (soundOn && masterVol > 0.001f && v.SfxComboChime.IsValid)
+                    if (soundOn && v.SfxComboChime.IsValid)
                     {
-                        AudioSystem.PlayOneShot(host.Audio, v.SfxComboChime, volume: 0.65f * masterVol, pitch: ev.Points != 0 ? 1.15f : 0.90f, pan: 0f, bus: AudioBus.Ui);
+                        AudioSystem.PlayOneShot(host.Audio, v.SfxComboChime, volume: 0.65f, pitch: ev.Points != 0 ? 1.15f : 0.90f, pan: 0f, bus: AudioBus.Ui);
                     }
                     break;
                 }
@@ -981,12 +988,15 @@ public static unsafe class TargetPopViewSystems
             TransformSystem.SetLocalPosition(ref w.Transforms, v.TitleSubEntity, new Vec3(virtualW * 0.5f, VirtualHeight * 0.66f, 0f));
 
             WallCalibration.WallToCanvas(TargetPopSystems.PlayBtnU.ToFloat(), TargetPopSystems.PlayBtnV.ToFloat(), aspect, out float playX, out float playY);
+            Vec2 playBtnSize = ComputeWallButtonSize(TargetPopSystems.PlayBtnHalfW, TargetPopSystems.PlayBtnHalfH, virtualW, maxW: 440f, maxH: 136f);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.PlayBtnEntity, new Vec3(playX, playY, 0f));
-            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.PlayBtnSprite, new Vec2(420f * btnPulse, 128f * btnPulse));
+            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.PlayBtnSprite, new Vec2(playBtnSize.X * btnPulse, playBtnSize.Y * btnPulse));
             TransformSystem.SetLocalPosition(ref w.Transforms, v.PlayBtnLabelEntity, new Vec3(playX, playY, 0f));
 
             WallCalibration.WallToCanvas(TargetPopSystems.KidsBtnU.ToFloat(), TargetPopSystems.KidsBtnV.ToFloat(), aspect, out float kidsX, out float kidsY);
+            Vec2 kidsBtnSize = ComputeWallButtonSize(TargetPopSystems.KidsBtnHalfW, TargetPopSystems.KidsBtnHalfH, virtualW, maxW: 400f, maxH: 92f);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.KidsBtnEntity, new Vec3(kidsX, kidsY, 0f));
+            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.KidsBtnSprite, kidsBtnSize);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.KidsBtnLabelEntity, new Vec3(kidsX, kidsY, 0f));
 
             if (sim.EffectiveKindergarten != v.LastKidsShown)
@@ -1012,9 +1022,10 @@ public static unsafe class TargetPopViewSystems
             TransformSystem.SetLocalPosition(ref w.Transforms, v.OverStatsEntity, new Vec3(virtualW * 0.5f, VirtualHeight * 0.56f, 0f));
 
             WallCalibration.WallToCanvas(TargetPopSystems.ReplayBtnU.ToFloat(), TargetPopSystems.ReplayBtnV.ToFloat(), aspect, out float repX, out float repY);
+            Vec2 replayBtnSize = ComputeWallButtonSize(TargetPopSystems.ReplayBtnHalfW, TargetPopSystems.ReplayBtnHalfH, virtualW, maxW: 450f, maxH: 136f);
             float repPulse = 1.0f + 0.025f * DetMath.Sin(v.VisualClock * 3.8f);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayBtnEntity, new Vec3(repX, repY, 0f));
-            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.ReplayBtnSprite, new Vec2(430f * repPulse, 124f * repPulse));
+            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.ReplayBtnSprite, new Vec2(replayBtnSize.X * repPulse, replayBtnSize.Y * repPulse));
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayBtnLabelEntity, new Vec3(repX, repY, 0f));
 
             if (v.LastModeShown != (byte)TargetPopMode.RoundOver)
@@ -1084,6 +1095,15 @@ public static unsafe class TargetPopViewSystems
         td.OutlineWidth = 0.12f;
         td.AnimFlags = TextAnimFlags.None; // Static crisp HUD text by default
         return td;
+    }
+
+    private static Vec2 ComputeWallButtonSize(Fix32 halfW, Fix32 halfH, float virtualW, float maxW, float maxH)
+    {
+        float hitW = halfW.ToFloat() * 2f * virtualW;
+        float hitH = halfH.ToFloat() * 2f * VirtualHeight;
+        float w = DetMath.Clamp(hitW * 0.92f, DetMath.Min(160f, hitW * 0.92f), maxW);
+        float h = DetMath.Clamp(hitH * 0.92f, DetMath.Min(64f, hitH * 0.92f), maxH);
+        return new Vec2(w, h);
     }
 
     private static float ComputeAspect(float width, float height) =>

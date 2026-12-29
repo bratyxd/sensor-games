@@ -13,7 +13,8 @@ on:
 
 permissions:
   contents: write
-  actions: write
+  pages: write
+  id-token: write
 
 jobs:
   export-and-release:
@@ -34,38 +35,42 @@ jobs:
 
       - name: Resolve Game Metadata & Tag
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_GAME_SLUG: ${{ github.event.inputs.game_slug }}
+          TARGET_REF_NAME: ${{ github.ref_name }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
 
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $slug = '${{ github.event.inputs.game_slug }}'.Trim()
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $slug = ([string]$env:INPUT_GAME_SLUG).Trim()
             if ($slug -notmatch '^[a-z0-9][a-z0-9_-]*$') {
               throw "Invalid game_slug input: '$slug'."
             }
             $gameJson = "games/$slug/game.json"
-            if (-not (Test-Path $gameJson)) {
+            if (-not (Test-Path -LiteralPath $gameJson)) {
               throw "Game manifest not found: '$gameJson'."
             }
-            $m = (Get-Content $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
+            $m = (Get-Content -LiteralPath $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
             $version = ([string]$m.version).Trim()
-            $name = ([string]$m.name).Trim()
+            $name = (([string]$m.name) -replace '[\r\n]+', ' ').Trim()
             $tag = "game-$slug-v$version"
           }
           else {
-            $tag = '${{ github.ref_name }}'
+            $tag = ([string]$env:TARGET_REF_NAME).Trim()
             if ($tag -notmatch '^game-([a-z0-9][a-z0-9_-]*)-v([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)$') {
               throw "Tag '$tag' does not match required format 'game-<slug>-v<version>'."
             }
             $slug = $Matches[1]
             $tagVersion = $Matches[2]
             $gameJson = "games/$slug/game.json"
-            if (-not (Test-Path $gameJson)) {
+            if (-not (Test-Path -LiteralPath $gameJson)) {
               throw "Game manifest not found for tag '$tag': '$gameJson'."
             }
-            $m = (Get-Content $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
+            $m = (Get-Content -LiteralPath $gameJson -Raw -Encoding UTF8) | ConvertFrom-Json
             $version = ([string]$m.version).Trim()
-            $name = ([string]$m.name).Trim()
+            $name = (([string]$m.name) -replace '[\r\n]+', ' ').Trim()
             if ($version -cne $tagVersion) {
               throw "Tag version '$tagVersion' does not match $gameJson version '$version'."
             }
@@ -92,25 +97,15 @@ jobs:
           & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/get_sdk.ps1 -Version v0.26.0
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Export Game Package & Update Catalog
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $owner, $repo = '${{ github.repository }}'.Split('/')
-          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 `
-            -Game '${{ steps.meta.outputs.slug }}' `
-            -RepoOwner $owner `
-            -RepoName $repo `
-            -Configuration Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Run Game SimTests
+        env:
+          GAME_SLUG: ${{ steps.meta.outputs.slug }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $slug = '${{ steps.meta.outputs.slug }}'
+          $slug = $env:GAME_SLUG
           $testsRoot = "games/$slug/tests"
-          $proj = Get-ChildItem -Path $testsRoot -Recurse -Filter '*SimTests*.csproj' -File | Select-Object -First 1
+          $proj = Get-ChildItem -LiteralPath $testsRoot -Recurse -Filter '*SimTests*.csproj' -File | Select-Object -First 1
           if (-not $proj) {
             throw "SimTests project not found under '$testsRoot'."
           }
@@ -123,16 +118,44 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Create or Update GitHub Release
+      - name: Export Game Package & Update Catalog
         env:
-          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GAME_SLUG: ${{ steps.meta.outputs.slug }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $slug = '${{ steps.meta.outputs.slug }}'
-          $version = '${{ steps.meta.outputs.version }}'
-          $name = '${{ steps.meta.outputs.name }}'
-          $tag = '${{ steps.meta.outputs.tag }}'
+          $owner, $repo = $env:TARGET_REPO.Split('/')
+          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 `
+            -Game $env:GAME_SLUG `
+            -RepoOwner $owner `
+            -RepoName $repo `
+            -Configuration Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Updated Catalog Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: updated-catalog
+          path: catalog
+          if-no-files-found: error
+
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          GAME_SLUG: ${{ steps.meta.outputs.slug }}
+          GAME_VERSION: ${{ steps.meta.outputs.version }}
+          GAME_NAME: ${{ steps.meta.outputs.name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $slug = $env:GAME_SLUG
+          $version = $env:GAME_VERSION
+          $name = $env:GAME_NAME
+          $tag = $env:RELEASE_TAG
+          $repo = $env:TARGET_REPO
 
           $zipName = "$slug-v$version.zip"
           $zipPath = "dist/games/$zipName"
@@ -147,27 +170,89 @@ jobs:
 
           $prevEap = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          & gh release view $tag -R '${{ github.repository }}' 1>$null 2>$null
+          & gh release view $tag -R $repo 1>$null 2>$null
           $exists = ($LASTEXITCODE -eq 0)
           $ErrorActionPreference = $prevEap
 
           if ($exists) {
-            & gh release upload $tag $zipPath $shaSumsPath -R '${{ github.repository }}' --clobber
+            & gh release upload $tag $zipPath $shaSumsPath -R $repo --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           else {
             & gh release create $tag $zipPath $shaSumsPath `
-              -R '${{ github.repository }}' `
+              -R $repo `
               --title "$name v$version" `
               --generate-notes
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Trigger GitHub Pages Catalog Deployment (on main)
+      - name: Sync Updated Catalog to main
         env:
-          GH_TOKEN: ${{ github.token }}
+          GAME_SLUG: ${{ steps.meta.outputs.slug }}
+          GAME_VERSION: ${{ steps.meta.outputs.version }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          & gh workflow run pages-manifest.yml -R '${{ github.repository }}' --ref main
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $slug = $env:GAME_SLUG
+          $version = $env:GAME_VERSION
+          $tmpCatalog = Join-Path ([System.IO.Path]::GetTempPath()) "catalog-sync-$PID"
+          if (Test-Path -LiteralPath $tmpCatalog) {
+            Remove-Item -LiteralPath $tmpCatalog -Recurse -Force
+          }
+          try {
+            Copy-Item -LiteralPath 'catalog' -Destination $tmpCatalog -Recurse -Force
+
+            & git checkout -- catalog
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & git clean -fd -- catalog
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            & git fetch origin main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & git checkout -B main origin/main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $stagedManifest = Join-Path $tmpCatalog 'manifest.json'
+            if (Test-Path -LiteralPath $stagedManifest) {
+              Copy-Item -LiteralPath $stagedManifest -Destination 'catalog/manifest.json' -Force
+            }
+            $stagedThumb = Join-Path (Join-Path $tmpCatalog 'thumbnails') "$slug.png"
+            if (Test-Path -LiteralPath $stagedThumb) {
+              New-Item -ItemType Directory -Force -Path 'catalog/thumbnails' | Out-Null
+              Copy-Item -LiteralPath $stagedThumb -Destination "catalog/thumbnails/$slug.png" -Force
+            }
+
+            $changes = @(& git status --porcelain -- catalog)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($changes.Count -eq 0) {
+              Write-Host 'catalog/ on main is already up to date.'
+              exit 0
+            }
+
+            & git config user.name 'github-actions[bot]'
+            & git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            & git add -- catalog/manifest.json
+            if (Test-Path -LiteralPath "catalog/thumbnails/$slug.png") {
+              & git add -- "catalog/thumbnails/$slug.png"
+            }
+            & git commit -m "catalog($slug): publish v$version [skip ci]"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            if (Test-Path -LiteralPath $tmpCatalog) {
+              Remove-Item -LiteralPath $tmpCatalog -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+  deploy-pages:
+    name: Deploy Updated Catalog to GitHub Pages
+    needs: export-and-release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages-manifest.yml
+    with:
+      catalog_artifact: updated-catalog

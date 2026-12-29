@@ -22,7 +22,7 @@ export interface Env {
    */
   FEEDBACK_FROM_EMAIL?: string;
   /**
-   * Deployment environment label (e.g. `production`, `staging`, `local`).
+   * Deployment environment label (e.g. `production`, `staging`, `development`, `test`).
    */
   ENVIRONMENT?: string;
   /**

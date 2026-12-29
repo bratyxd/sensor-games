@@ -333,7 +333,7 @@ public static class HubStateStorage
         }
     }
 
-    public static bool SaveAtomic(string dataDir, HubStateData state)
+    public static bool SaveAtomic(string dataDir, HubStateData state, bool preserveExistingBackup = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDir);
         ArgumentNullException.ThrowIfNull(state);
@@ -364,7 +364,7 @@ public static class HubStateStorage
                 fs.Flush(flushToDisk: true);
             }
 
-            if (File.Exists(path))
+            if (File.Exists(path) && !preserveExistingBackup)
             {
                 File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
             }
@@ -418,17 +418,46 @@ public static class HubStateStorage
 
         if (Directory.Exists(gamesDir))
         {
-            // 1. Scan ONLY for leftover *.old directories (from interrupted atomic swap)
-            foreach (string oldDirPath in Directory.EnumerateDirectories(gamesDir, "*" + OldSuffix, SearchOption.TopDirectoryOnly))
+            // 1. Scan ONLY for leftover *.old and *.old.<guid8> directories (from atomic swaps)
+            var oldBackupsByGame = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string dirPath in Directory.EnumerateDirectories(gamesDir, "*", SearchOption.TopDirectoryOnly))
             {
-                recoveredCrash = true;
-                string folderName = Path.GetFileName(oldDirPath);
-                string gameId = folderName.Substring(0, folderName.Length - OldSuffix.Length);
+                string folderName = Path.GetFileName(dirPath);
+                if (!TryParseOldBackupFolderName(folderName, out string gameId))
+                {
+                    continue;
+                }
+
                 if (string.IsNullOrWhiteSpace(gameId))
                 {
-                    TryDeleteDirectory(oldDirPath);
+                    if (hadLock)
+                    {
+                        recoveredCrash = true;
+                    }
+
+                    TryDeleteDirectory(dirPath);
                     cleanedArtifacts.Add(folderName);
                     continue;
+                }
+
+                if (!oldBackupsByGame.TryGetValue(gameId, out List<string>? list))
+                {
+                    list = new List<string>(2);
+                    oldBackupsByGame[gameId] = list;
+                }
+
+                list.Add(dirPath);
+            }
+
+            foreach (KeyValuePair<string, List<string>> kv in oldBackupsByGame)
+            {
+                string gameId = kv.Key;
+                List<string> backupDirs = kv.Value;
+
+                // Newest backup first so crash recovery restores the latest valid backup
+                if (backupDirs.Count > 1)
+                {
+                    backupDirs.Sort((a, b) => Directory.GetLastWriteTimeUtc(b).CompareTo(Directory.GetLastWriteTimeUtc(a)));
                 }
 
                 string targetDir = Path.Combine(gamesDir, gameId);
@@ -437,27 +466,68 @@ public static class HubStateStorage
 
                 if (!targetLooksPresent)
                 {
-                    try
+                    // Primary game directory is missing/incomplete: restore from newest valid backup as crash recovery
+                    recoveredCrash = true;
+                    bool restored = false;
+
+                    for (int i = 0; i < backupDirs.Count; i++)
                     {
-                        if (Directory.Exists(targetDir))
+                        string oldDirPath = backupDirs[i];
+                        string folderName = Path.GetFileName(oldDirPath);
+
+                        if (!restored && File.Exists(Path.Combine(oldDirPath, "game.json")))
                         {
-                            TryDeleteDirectory(targetDir);
+                            try
+                            {
+                                if (Directory.Exists(targetDir))
+                                {
+                                    TryDeleteDirectory(targetDir);
+                                }
+
+                                Directory.Move(oldDirPath, targetDir);
+                                restoredBackupGames.Add(gameId);
+                                affectedByRecovery.Add(gameId);
+                                restored = true;
+                                continue;
+                            }
+                            catch
+                            {
+                                affectedByRecovery.Add(gameId);
+                            }
                         }
 
-                        Directory.Move(oldDirPath, targetDir);
-                        restoredBackupGames.Add(gameId);
-                        affectedByRecovery.Add(gameId);
+                        TryDeleteDirectory(oldDirPath);
+                        cleanedArtifacts.Add(folderName);
                     }
-                    catch
+
+                    if (!restored)
                     {
                         affectedByRecovery.Add(gameId);
                     }
                 }
+                else if (hadLock)
+                {
+                    // Interrupted refresh crashed after swapping new files into place: clean backup & flag game for repair
+                    recoveredCrash = true;
+                    for (int i = 0; i < backupDirs.Count; i++)
+                    {
+                        string oldDirPath = backupDirs[i];
+                        TryDeleteDirectory(oldDirPath);
+                        cleanedArtifacts.Add(Path.GetFileName(oldDirPath));
+                    }
+
+                    affectedByRecovery.Add(gameId);
+                }
                 else
                 {
-                    TryDeleteDirectory(oldDirPath);
-                    cleanedArtifacts.Add(folderName);
-                    affectedByRecovery.Add(gameId);
+                    // No refresh.lock and target is present: leftover backup from a transient AV/Explorer lock after
+                    // a completed swap. Silently clean up without falsely demoting a healthy game to NeedsRefresh.
+                    for (int i = 0; i < backupDirs.Count; i++)
+                    {
+                        string oldDirPath = backupDirs[i];
+                        TryDeleteDirectory(oldDirPath);
+                        cleanedArtifacts.Add(Path.GetFileName(oldDirPath));
+                    }
                 }
             }
 
@@ -554,7 +624,8 @@ public static class HubStateStorage
 
         if (stateDirty && Directory.Exists(dataDir))
         {
-            SaveAtomic(dataDir, state);
+            // Preserve the known-good .bak file when recovering from a corrupted primary hub_state.json
+            SaveAtomic(dataDir, state, preserveExistingBackup: restoredFromBackup);
         }
 
         // 5. Client-side 30-day local log retention cleanup (<1 ms, non-recursive, never touches active engine.log)
@@ -664,14 +735,16 @@ public static class HubStateStorage
             return false;
         }
 
-        // 2. Entry DLL existence + non-empty + exact expected size (when known)
-        if (!string.IsNullOrWhiteSpace(game.EntryDll))
+        // 2. Entry DLL existence + non-empty + exact expected size (when known); empty EntryDll is never healthy
+        if (string.IsNullOrWhiteSpace(game.EntryDll))
         {
-            string dllPath = Path.Combine(gameDir, game.EntryDll);
-            if (!CheckFileSize(dllPath, game.EntryDllSizeBytes))
-            {
-                return false;
-            }
+            return false;
+        }
+
+        if (!CatalogRefreshService.TryResolveSafeRelativePath(gameDir, game.EntryDll, out string dllPath, out _) ||
+            !CheckFileSize(dllPath, game.EntryDllSizeBytes))
+        {
+            return false;
         }
 
         // 3. Expected .bpack files existence + non-empty + exact expected size
@@ -685,8 +758,8 @@ public static class HubStateStorage
                     continue;
                 }
 
-                string bpackPath = Path.Combine(gameDir, bpack.RelativePath);
-                if (!CheckFileSize(bpackPath, bpack.SizeBytes))
+                if (!CatalogRefreshService.TryResolveSafeRelativePath(gameDir, bpack.RelativePath, out string bpackPath, out _) ||
+                    !CheckFileSize(bpackPath, bpack.SizeBytes))
                 {
                     return false;
                 }
@@ -716,6 +789,31 @@ public static class HubStateStorage
         }
 
         return true;
+    }
+
+    internal static bool TryParseOldBackupFolderName(string folderName, out string gameId)
+    {
+        gameId = string.Empty;
+        if (string.IsNullOrWhiteSpace(folderName))
+        {
+            return false;
+        }
+
+        if (folderName.EndsWith(OldSuffix, StringComparison.OrdinalIgnoreCase))
+        {
+            gameId = folderName.Substring(0, folderName.Length - OldSuffix.Length);
+            return true;
+        }
+
+        string uniqueMarker = OldSuffix + ".";
+        int markerIdx = folderName.IndexOf(uniqueMarker, StringComparison.OrdinalIgnoreCase);
+        if (markerIdx >= 0 && markerIdx + uniqueMarker.Length < folderName.Length)
+        {
+            gameId = folderName.Substring(0, markerIdx);
+            return true;
+        }
+
+        return false;
     }
 
     private static string InferGameIdFromTmpFileName(string fileName)
@@ -852,14 +950,12 @@ public static class HubStateStorage
                 else if (reader.ValueTextEquals("lastRefreshUtc"u8))
                 {
                     reader.Read();
-                    result.LastRefreshUtc = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty) : string.Empty;
+                    result.LastRefreshUtc = ReadStringOrSkip(ref reader, string.Empty, trim: false);
                 }
                 else if (reader.ValueTextEquals("catalogUrl"u8))
                 {
                     reader.Read();
-                    result.CatalogUrl = reader.TokenType == JsonTokenType.String
-                        ? (reader.GetString() ?? HubVersion.DefaultCatalogUrl)
-                        : HubVersion.DefaultCatalogUrl;
+                    result.CatalogUrl = ReadStringOrSkip(ref reader, HubVersion.DefaultCatalogUrl, trim: false);
                 }
                 else if (reader.ValueTextEquals("games"u8))
                 {
@@ -918,32 +1014,32 @@ public static class HubStateStorage
             if (reader.ValueTextEquals("id"u8))
             {
                 reader.Read();
-                rec.Id = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.Id = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("name"u8))
             {
                 reader.Read();
-                rec.Name = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.Name = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("version"u8))
             {
                 reader.Read();
-                rec.Version = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.Version = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("description"u8))
             {
                 reader.Read();
-                rec.Description = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.Description = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("entryType"u8))
             {
                 reader.Read();
-                rec.EntryType = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.EntryType = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("entryDll"u8))
             {
                 reader.Read();
-                rec.EntryDll = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.EntryDll = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("entryDllSizeBytes"u8))
             {
@@ -972,27 +1068,27 @@ public static class HubStateStorage
             else if (reader.ValueTextEquals("installedSha256"u8))
             {
                 reader.Read();
-                rec.InstalledSha256 = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim().ToLowerInvariant() : string.Empty;
+                rec.InstalledSha256 = ReadStringOrSkip(ref reader, string.Empty, trim: true).ToLowerInvariant();
             }
             else if (reader.ValueTextEquals("minHubVersion"u8))
             {
                 reader.Read();
-                rec.MinHubVersion = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? "0.1.0").Trim() : "0.1.0";
+                rec.MinHubVersion = ReadStringOrSkip(ref reader, "0.1.0", trim: true);
             }
             else if (reader.ValueTextEquals("author"u8))
             {
                 reader.Read();
-                rec.Author = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.Author = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("thumbnailPath"u8))
             {
                 reader.Read();
-                rec.ThumbnailPath = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                rec.ThumbnailPath = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("status"u8))
             {
                 reader.Read();
-                string? s = reader.TokenType == JsonTokenType.String ? reader.GetString() : null;
+                string s = ReadStringOrSkip(ref reader, string.Empty, trim: false);
                 rec.Status = s switch
                 {
                     "NeedsRefresh" => InstalledGameStatus.NeedsRefresh,
@@ -1003,12 +1099,12 @@ public static class HubStateStorage
             else if (reader.ValueTextEquals("installedAtUtc"u8))
             {
                 reader.Read();
-                rec.InstalledAtUtc = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty) : string.Empty;
+                rec.InstalledAtUtc = ReadStringOrSkip(ref reader, string.Empty, trim: false);
             }
             else if (reader.ValueTextEquals("lastCheckedUtc"u8))
             {
                 reader.Read();
-                rec.LastCheckedUtc = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty) : string.Empty;
+                rec.LastCheckedUtc = ReadStringOrSkip(ref reader, string.Empty, trim: false);
             }
             else if (reader.ValueTextEquals("tags"u8))
             {
@@ -1087,7 +1183,7 @@ public static class HubStateStorage
             if (reader.ValueTextEquals("relativePath"u8))
             {
                 reader.Read();
-                file.RelativePath = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                file.RelativePath = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("sizeBytes"u8))
             {
@@ -1109,6 +1205,18 @@ public static class HubStateStorage
         }
 
         return file;
+    }
+
+    private static string ReadStringOrSkip(ref Utf8JsonReader reader, string fallback, bool trim)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string value = reader.GetString() ?? fallback;
+            return trim ? value.Trim() : value;
+        }
+
+        reader.Skip();
+        return fallback;
     }
 
     public static void WriteTo(Utf8JsonWriter writer, HubStateData state)

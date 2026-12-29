@@ -16,6 +16,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="SensorHub.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="$(BringSdkDir)\src\BringEngine\BringEngine.csproj" />
     <ProjectReference Include="..\..\sdk\SensorGame.Sdk\SensorGame.Sdk.csproj" />
     <PackageReference Include="System.IO.Ports" Version="10.0.16" />

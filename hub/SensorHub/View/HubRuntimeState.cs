@@ -59,12 +59,17 @@ public struct WallUiInputBridge
             TouchPoint tp = rawInput.Touches[0];
             bool down = tp.Active != 0 && tp.Phase is TouchPhase.Began or TouchPhase.Moved or TouchPhase.Stationary;
             bool ended = tp.Active != 0 && tp.Phase == TouchPhase.Ended;
+            bool cancelled = tp.Active != 0 && tp.Phase == TouchPhase.Cancelled;
+
             if (down || ended)
             {
                 float safeW = windowWidth > 1f ? windowWidth : 1280f;
                 float safeH = windowHeight > 1f ? windowHeight : 720f;
-                uiInput.MouseX = DetMath.Clamp01(tp.X) * safeW;
-                uiInput.MouseY = DetMath.Clamp01(tp.Y) * safeH;
+                // SDL3 touch coordinates are already in backing-pixel space (matching MouseX / MouseY)
+                uiInput.MouseX = DetMath.Clamp(tp.X, 0f, safeW);
+                uiInput.MouseY = DetMath.Clamp(tp.Y, 0f, safeH);
+                _clickStage = 0;
+
                 if (down)
                 {
                     uiInput.MouseButtonsDown |= 1u;
@@ -86,6 +91,16 @@ public struct WallUiInputBridge
                     _wasTouchDown = 0;
                 }
 
+                return uiInput;
+            }
+
+            // Cancelled or inactive touch: always clear touch-down state so next Began is never suppressed
+            _wasTouchDown = 0;
+            if (cancelled)
+            {
+                _clickStage = 0;
+                uiInput.MouseButtonsDown &= ~1u;
+                uiInput.MouseButtonsPrev &= ~1u;
                 return uiInput;
             }
         }
@@ -183,11 +198,14 @@ public sealed unsafe class HubRuntimeState
     public bool HasCalibrationFile;
     public bool LidarStarted;
 
-    // Debug overlay visual hit rings & recent wall hit history
+    // Debug overlay visual hit rings, persistent gameplay hit queue (0-substep safe), & recent wall hit history
     public readonly DebugHitRing[] DebugRings = new DebugHitRing[MaxDebugHitRings];
     public int DebugRingCursor;
     public WallHitBuffer RecentHits;
+    public WallHitBuffer PendingGameplayHits;
     public WallUiInputBridge UiInputBridge;
+
+    public void ClearPendingGameplayHits() => PendingGameplayHits.Clear();
 
     // Connected display snapshot (refreshed on Main Thread)
     public readonly DisplayInfo[] Displays = new DisplayInfo[MaxDisplays];

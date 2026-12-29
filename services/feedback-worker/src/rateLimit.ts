@@ -36,17 +36,32 @@ export function parseRateLimitConfig(env: Env): RateLimitConfig {
   };
 }
 
-export function extractClientIp(request: Request): string {
+export function isLocalOrTestEnvironment(
+  env?: Pick<Env, "ENVIRONMENT">,
+): boolean {
+  const normalized = env?.ENVIRONMENT?.trim().toLowerCase();
+  return normalized === "test" || normalized === "development";
+}
+
+export function extractClientIp(
+  request: Request,
+  env?: Pick<Env, "ENVIRONMENT">,
+): string {
   const cfIp = request.headers.get("CF-Connecting-IP")?.trim();
   if (cfIp) {
     return cfIp;
   }
 
-  const forwardedFor = request.headers.get("X-Forwarded-For");
-  if (forwardedFor) {
-    const firstIp = forwardedFor.split(",", 1)[0]?.trim();
-    if (firstIp) {
-      return firstIp;
+  // Only trust X-Forwarded-For fallback in explicit local dev/test environments.
+  // In production (and whenever ENVIRONMENT is unset/other), rely exclusively on
+  // Cloudflare's edge-populated CF-Connecting-IP header and fail closed to "unknown".
+  if (isLocalOrTestEnvironment(env)) {
+    const forwardedFor = request.headers.get("X-Forwarded-For");
+    if (forwardedFor) {
+      const firstIp = forwardedFor.split(",", 1)[0]?.trim();
+      if (firstIp) {
+        return firstIp;
+      }
     }
   }
 

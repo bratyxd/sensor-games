@@ -695,7 +695,7 @@ public static unsafe class WallHitDetectorSystem
                  spSeed.DistanceMm > cfg.FarSingleRayDistanceMm &&
                  spSeed.Quality >= cfg.FarSingleRayMinQuality);
 
-            if (acceptedCluster)
+            if (acceptedCluster && hitsWritten < outHits.Length)
             {
                 float inv = 1f / ptCount;
                 float meanX = sumX * inv;
@@ -703,8 +703,7 @@ public static unsafe class WallHitDetectorSystem
                 float meanU = sumU * inv;
                 float meanV = sumV * inv;
 
-                if (TryAcceptDebouncedHit(ref d, meanX, meanY, cfg.DebounceRadiusMm) &&
-                    hitsWritten < outHits.Length)
+                if (TryAcceptDebouncedHit(ref d, meanX, meanY, cfg.DebounceRadiusMm))
                 {
                     outHits[hitsWritten++] = new WallHitInput
                     {
@@ -965,6 +964,11 @@ public static unsafe class WallHitDetectorSystem
 
     private static bool TryAcceptDebouncedHit(ref LidarDetectorState d, float xMm, float yMm, float debounceRadiusMm)
     {
+        if (debounceRadiusMm <= 0f || !float.IsFinite(debounceRadiusMm) || d.RecentHits == null)
+        {
+            return true;
+        }
+
         float radSq = debounceRadiusMm * debounceRadiusMm;
         int freeSlot = -1;
         int oldestSlot = 0;

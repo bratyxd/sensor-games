@@ -31,10 +31,25 @@ public static unsafe class LidarSerialSystem
         RplidarProtocol.FallbackBaud,     // 115200 bps (RPLIDAR A2M8 / A1M8)
     };
 
+    private sealed class SessionState
+    {
+        public readonly long Epoch;
+        public readonly ManualResetEventSlim Wake;
+        public volatile int StopRequested;
+
+        public SessionState(long epoch)
+        {
+            Epoch = epoch;
+            Wake = new ManualResetEventSlim(false);
+        }
+    }
+
+    private static readonly object s_lifecycleLock = new object();
     private static readonly object s_ringLock = new object();
     private static readonly byte[] s_ring = new byte[RingSize];
-    private static int s_writePos;
-    private static int s_readPos;
+    private static int s_ringHead;
+    private static int s_ringTail;
+    private static int s_ringCount;
     private static int s_parserResetNeeded;
 
     private static readonly object s_ctrlLock = new object();
@@ -45,12 +60,12 @@ public static unsafe class LidarSerialSystem
 
     private static string s_targetPort = "AUTO";
     private static int s_reconnectSeq;
-    private static int s_stopRequested;
+    private static long s_sessionEpoch;
+    private static SessionState? s_activeSession;
 
     private static int s_status = (int)LidarConnStatus.Disconnected;
     private static string s_activePort = string.Empty;
 
-    private static ManualResetEventSlim? s_wakeEvent;
     private static Thread? s_thread;
     private static LogState* s_log;
     private static int s_started;
@@ -67,101 +82,146 @@ public static unsafe class LidarSerialSystem
             return;
         }
 
-        if (Interlocked.Exchange(ref s_started, 1) != 0)
+        lock (s_lifecycleLock)
         {
-            return;
-        }
-
-        lock (s_logLock)
-        {
-            s_log = log;
-        }
-
-        Volatile.Write(ref s_stopRequested, 0);
-        ClearRingBuffer(markParserReset: false);
-        Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
-        Volatile.Write(ref s_activePort, string.Empty);
-
-        ManualResetEventSlim wake = new ManualResetEventSlim(false);
-        lock (s_ctrlLock)
-        {
-            s_targetPort = string.IsNullOrWhiteSpace(preferredPort) ? "AUTO" : preferredPort.Trim();
-            s_reconnectSeq = 0;
-            s_wakeEvent = wake;
-        }
-
-        RefreshPorts();
-
-        s_thread = new Thread(() =>
-        {
-            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            if (Volatile.Read(ref s_started) != 0)
             {
-                WorkerMain(wake);
+                return;
             }
-        })
-        {
-            Name = "SensorHub.LidarSerial",
-            IsBackground = true,
-        };
-        s_thread.Start();
 
-        LogInfo($"LidarSerialSystem started (targetPort={s_targetPort}, autoBaud=256000->115200, detectedPorts={Volatile.Read(ref s_portCount)})");
+            long epoch = Interlocked.Increment(ref s_sessionEpoch);
+            SessionState session = new SessionState(epoch);
+            string targetPort = string.IsNullOrWhiteSpace(preferredPort) ? "AUTO" : preferredPort.Trim();
+
+            lock (s_logLock)
+            {
+                s_log = log;
+            }
+
+            ClearRingBuffer(markParserReset: false);
+
+            lock (s_ctrlLock)
+            {
+                s_targetPort = targetPort;
+                s_reconnectSeq++;
+                s_activeSession = session;
+                Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
+                Volatile.Write(ref s_activePort, string.Empty);
+            }
+
+            RefreshPorts();
+
+            Thread thread = new Thread(() =>
+            {
+                if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+                {
+                    WorkerMain(session);
+                }
+            })
+            {
+                Name = "SensorHub.LidarSerial",
+                IsBackground = true,
+            };
+
+            s_thread = thread;
+            try
+            {
+                thread.Start();
+            }
+            catch
+            {
+                Interlocked.Increment(ref s_sessionEpoch);
+                session.StopRequested = 1;
+                lock (s_ctrlLock)
+                {
+                    if (ReferenceEquals(s_activeSession, session))
+                    {
+                        s_activeSession = null;
+                    }
+                }
+
+                lock (s_logLock)
+                {
+                    s_log = null;
+                }
+
+                s_thread = null;
+                session.Wake.Dispose();
+                throw;
+            }
+
+            Volatile.Write(ref s_started, 1);
+
+            LogInfo(session, $"LidarSerialSystem started (targetPort={targetPort}, autoBaud=256000->115200, detectedPorts={Volatile.Read(ref s_portCount)})");
+        }
     }
 
     public static void Stop()
     {
-        if (Interlocked.Exchange(ref s_started, 0) == 0)
+        lock (s_lifecycleLock)
         {
-            return;
-        }
-
-        // Clear s_log under lock BEFORE signaling stop / joining so worker can never dereference freed LogState*
-        lock (s_logLock)
-        {
-            s_log = null;
-        }
-
-        ManualResetEventSlim? wake;
-        lock (s_ctrlLock)
-        {
-            Volatile.Write(ref s_stopRequested, 1);
-            wake = s_wakeEvent;
-            try
+            if (Volatile.Read(ref s_started) == 0)
             {
-                wake?.Set();
+                return;
             }
-            catch (ObjectDisposedException)
+
+            // Invalidate session epoch and clear s_log BEFORE signaling stop / joining so any
+            // stalling worker can never dereference freed LogState* or mutate shared ring/status.
+            Interlocked.Increment(ref s_sessionEpoch);
+
+            lock (s_logLock)
             {
+                s_log = null;
             }
-        }
 
-        Thread? t = s_thread;
-        s_thread = null;
-        bool joined = true;
-        if (t != null && t.IsAlive)
-        {
-            joined = t.Join(millisecondsTimeout: 1200);
-        }
+            SessionState? session;
+            lock (s_ctrlLock)
+            {
+                session = s_activeSession;
+                s_activeSession = null;
+                if (session != null)
+                {
+                    session.StopRequested = 1;
+                    try
+                    {
+                        session.Wake.Set();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
 
-        // Only dispose s_wakeEvent if worker thread actually exited (avoids ObjectDisposedException if CreateFile stalled)
-        lock (s_ctrlLock)
-        {
-            if (joined)
+            Thread? t = s_thread;
+            s_thread = null;
+            bool joined = true;
+            if (t != null && t.IsAlive)
+            {
+                joined = t.Join(millisecondsTimeout: 1200);
+            }
+
+            // Only dispose this session's local Wake if its worker thread actually exited
+            // (avoids ObjectDisposedException if a slow BT SPP CreateFile stalled past Join timeout).
+            if (joined && session != null)
             {
                 try
                 {
-                    s_wakeEvent?.Dispose();
+                    session.Wake.Dispose();
                 }
                 catch (ObjectDisposedException)
                 {
                 }
             }
 
-            s_wakeEvent = null;
-        }
+            lock (s_ctrlLock)
+            {
+                Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
+                Volatile.Write(ref s_activePort, string.Empty);
+            }
 
-        Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
-        Volatile.Write(ref s_activePort, string.Empty);
+            ClearRingBuffer(markParserReset: false);
+            Volatile.Write(ref s_started, 0);
+        }
     }
 
     public static void RefreshPorts()
@@ -499,12 +559,16 @@ public static unsafe class LidarSerialSystem
         {
             s_targetPort = string.IsNullOrWhiteSpace(preferredPort) ? "AUTO" : preferredPort.Trim();
             s_reconnectSeq++;
-            try
+            SessionState? session = s_activeSession;
+            if (session != null)
             {
-                s_wakeEvent?.Set();
-            }
-            catch (ObjectDisposedException)
-            {
+                try
+                {
+                    session.Wake.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }
@@ -548,20 +612,52 @@ public static unsafe class LidarSerialSystem
                 s_parserResetNeeded = 0;
             }
 
-            int avail = s_writePos - s_readPos;
+            int avail = s_ringCount;
             if (avail <= 0)
             {
                 return 0;
             }
 
             int toRead = avail < dst.Length ? avail : dst.Length;
+            int head = s_ringHead;
             for (int i = 0; i < toRead; i++)
             {
-                dst[i] = s_ring[(s_readPos + i) & RingMask];
+                dst[i] = s_ring[(head + i) & RingMask];
             }
 
-            s_readPos += toRead;
+            s_ringHead = (head + toRead) & RingMask;
+            s_ringCount = avail - toRead;
             return toRead;
+        }
+    }
+
+    private static bool IsSessionActive(SessionState session)
+        => session.StopRequested == 0 && Volatile.Read(ref s_sessionEpoch) == session.Epoch;
+
+    private static void SetSessionStatus(SessionState session, LidarConnStatus status, string activePort)
+    {
+        lock (s_ctrlLock)
+        {
+            if (!IsSessionActive(session))
+            {
+                return;
+            }
+
+            Volatile.Write(ref s_status, (int)status);
+            Volatile.Write(ref s_activePort, activePort);
+        }
+    }
+
+    private static void SetSessionStatusOnly(SessionState session, LidarConnStatus status)
+    {
+        lock (s_ctrlLock)
+        {
+            if (!IsSessionActive(session))
+            {
+                return;
+            }
+
+            Volatile.Write(ref s_status, (int)status);
         }
     }
 
@@ -569,48 +665,120 @@ public static unsafe class LidarSerialSystem
     {
         lock (s_ringLock)
         {
-            s_writePos = 0;
-            s_readPos = 0;
+            s_ringHead = 0;
+            s_ringTail = 0;
+            s_ringCount = 0;
             s_parserResetNeeded = markParserReset ? 1 : 0;
         }
     }
 
-    private static void PushRingBytes(ReadOnlySpan<byte> src)
+    private static void ClearRingBufferForSession(SessionState session, bool markParserReset)
     {
         lock (s_ringLock)
         {
-            int free = RingSize - (s_writePos - s_readPos);
-            if (free <= 0)
+            if (!IsSessionActive(session))
             {
                 return;
             }
 
-            int count = src.Length < free ? src.Length : free;
-            for (int i = 0; i < count; i++)
-            {
-                s_ring[(s_writePos + i) & RingMask] = src[i];
-            }
-
-            s_writePos += count;
+            s_ringHead = 0;
+            s_ringTail = 0;
+            s_ringCount = 0;
+            s_parserResetNeeded = markParserReset ? 1 : 0;
         }
     }
 
-    private static void LogInfo(string message)
+    private static void PushRingBytes(SessionState session, ReadOnlySpan<byte> src)
+    {
+        if (src.IsEmpty)
+        {
+            return;
+        }
+
+        lock (s_ringLock)
+        {
+            if (!IsSessionActive(session))
+            {
+                return;
+            }
+
+            PushRingBytesLocked(src);
+        }
+    }
+
+    private static void PushRingBytesLocked(ReadOnlySpan<byte> src)
+    {
+        int free = RingSize - s_ringCount;
+        if (src.Length > free)
+        {
+            // Ring overflow: flush stale/partial bytes up to a clean boundary and signal
+            // WallHitDetectorSystem to reset Parser & RevPointCount before consuming fresh bytes.
+            s_ringHead = 0;
+            s_ringTail = 0;
+            s_ringCount = 0;
+            s_parserResetNeeded = 1;
+
+            if (src.Length > RingSize)
+            {
+                src = src.Slice(src.Length - RingSize);
+            }
+        }
+
+        int tail = s_ringTail;
+        for (int i = 0; i < src.Length; i++)
+        {
+            s_ring[(tail + i) & RingMask] = src[i];
+        }
+
+        s_ringTail = (tail + src.Length) & RingMask;
+        s_ringCount += src.Length;
+    }
+
+    internal static long GetSessionEpochForTest() => Volatile.Read(ref s_sessionEpoch);
+
+    internal static void ClearRingBufferForTest(bool markParserReset = false)
+        => ClearRingBuffer(markParserReset);
+
+    internal static void PushRingBytesForTest(ReadOnlySpan<byte> src)
+    {
+        if (src.IsEmpty)
+        {
+            return;
+        }
+
+        lock (s_ringLock)
+        {
+            PushRingBytesLocked(src);
+        }
+    }
+
+    internal static void SimulateStaleSessionWriteForTest(
+        long staleEpoch,
+        ReadOnlySpan<byte> bytes,
+        LidarConnStatus status,
+        string activePort)
+    {
+        var stale = new SessionState(staleEpoch);
+        PushRingBytes(stale, bytes);
+        SetSessionStatus(stale, status, activePort);
+    }
+
+    private static void LogInfo(SessionState session, string message)
     {
         lock (s_logLock)
         {
-            if (s_log != null && Volatile.Read(ref s_stopRequested) == 0)
+            if (s_log != null && IsSessionActive(session))
             {
                 LogSystem.Info(s_log, message);
             }
         }
     }
 
-    private static void LogWarn(string message)
+    private static void LogWarn(SessionState session, string message)
     {
         lock (s_logLock)
         {
-            if (s_log != null && Volatile.Read(ref s_stopRequested) == 0)
+            if (s_log != null && IsSessionActive(session))
             {
                 LogSystem.Warn(s_log, message);
             }
@@ -620,19 +788,19 @@ public static unsafe class LidarSerialSystem
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("macos")]
-    private static void WorkerMain(ManualResetEventSlim wake)
+    private static void WorkerMain(SessionState session)
     {
         byte[] readBuf = new byte[1024];
         string[] candidates = new string[MaxCachedPorts];
         bool[] openFailed = new bool[MaxCachedPorts];
 
-        while (Volatile.Read(ref s_stopRequested) == 0)
+        while (IsSessionActive(session))
         {
             string targetPort;
             int seq;
             lock (s_ctrlLock)
             {
-                if (Volatile.Read(ref s_stopRequested) != 0)
+                if (!IsSessionActive(session))
                 {
                     break;
                 }
@@ -641,7 +809,7 @@ public static unsafe class LidarSerialSystem
                 seq = s_reconnectSeq;
                 try
                 {
-                    wake.Reset();
+                    session.Wake.Reset();
                 }
                 catch (ObjectDisposedException)
                 {
@@ -649,7 +817,17 @@ public static unsafe class LidarSerialSystem
                 }
             }
 
+            if (!IsSessionActive(session))
+            {
+                break;
+            }
+
             RefreshPorts();
+
+            if (!IsSessionActive(session))
+            {
+                break;
+            }
 
             int candCount = 0;
             if (!string.Equals(targetPort, "AUTO", StringComparison.OrdinalIgnoreCase))
@@ -669,9 +847,8 @@ public static unsafe class LidarSerialSystem
 
             if (candCount == 0)
             {
-                Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
-                Volatile.Write(ref s_activePort, string.Empty);
-                WaitCancellable(1500, seq, wake);
+                SetSessionStatus(session, LidarConnStatus.Disconnected, string.Empty);
+                WaitCancellable(session, 1500, seq);
                 continue;
             }
 
@@ -680,10 +857,10 @@ public static unsafe class LidarSerialSystem
             // Auto-baud probe: ALWAYS try 256000 (A2M12) first, then 115200 (A2M8/A1M8) for both AUTO and manual COM*
             bool connectedAny = false;
             bool streamTimedOut = false;
-            for (int bPass = 0; bPass < s_baudProbeOrder.Length && !connectedAny && !streamTimedOut && !ShouldAbort(seq); bPass++)
+            for (int bPass = 0; bPass < s_baudProbeOrder.Length && !connectedAny && !streamTimedOut && !ShouldAbort(session, seq); bPass++)
             {
                 int baud = s_baudProbeOrder[bPass];
-                for (int c = 0; c < candCount && !connectedAny && !streamTimedOut && !ShouldAbort(seq); c++)
+                for (int c = 0; c < candCount && !connectedAny && !streamTimedOut && !ShouldAbort(session, seq); c++)
                 {
                     if (openFailed[c])
                     {
@@ -691,10 +868,9 @@ public static unsafe class LidarSerialSystem
                     }
 
                     string portName = candidates[c];
-                    Volatile.Write(ref s_status, (int)LidarConnStatus.Probing);
-                    Volatile.Write(ref s_activePort, portName);
+                    SetSessionStatus(session, LidarConnStatus.Probing, portName);
 
-                    if (TryRunSession(portName, baud, seq, readBuf, wake, out bool failedToOpen, out bool timedOut))
+                    if (TryRunSession(session, portName, baud, seq, readBuf, out bool failedToOpen, out bool timedOut))
                     {
                         connectedAny = true;
                     }
@@ -713,11 +889,10 @@ public static unsafe class LidarSerialSystem
                 }
             }
 
-            if (!connectedAny && Volatile.Read(ref s_stopRequested) == 0)
+            if (!connectedAny && IsSessionActive(session))
             {
-                Volatile.Write(ref s_status, (int)LidarConnStatus.Disconnected);
-                Volatile.Write(ref s_activePort, string.Empty);
-                WaitCancellable(1500, seq, wake);
+                SetSessionStatus(session, LidarConnStatus.Disconnected, string.Empty);
+                WaitCancellable(session, 1500, seq);
             }
         }
     }
@@ -726,11 +901,11 @@ public static unsafe class LidarSerialSystem
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("macos")]
     private static bool TryRunSession(
+        SessionState session,
         string portName,
         int baudRate,
         int expectedSeq,
         byte[] readBuf,
-        ManualResetEventSlim wake,
         out bool portOpenFailed,
         out bool streamTimedOut)
     {
@@ -741,6 +916,11 @@ public static unsafe class LidarSerialSystem
 
         try
         {
+            if (ShouldAbort(session, expectedSeq))
+            {
+                return false;
+            }
+
             port = new SerialPort(portName, baudRate, Parity.None, 8, StopBits.One)
             {
                 Handshake = Handshake.None,
@@ -761,11 +941,17 @@ public static unsafe class LidarSerialSystem
                 return false;
             }
 
+            // If Stop() timed out while CreateFile/Open was stalled, abort immediately without touching shared state.
+            if (ShouldAbort(session, expectedSeq))
+            {
+                return false;
+            }
+
             // 1. STOP any previous scan + flush RX buffer
             byte[] cmdBuf = new byte[8];
             int stopLen = RplidarProtocol.WriteStop(cmdBuf);
             port.Write(cmdBuf, 0, stopLen);
-            if (WaitCancellable(25, expectedSeq, wake))
+            if (WaitCancellable(session, 25, expectedSeq))
             {
                 return false;
             }
@@ -777,7 +963,7 @@ public static unsafe class LidarSerialSystem
             port.Write(cmdBuf, 0, infoLen);
 
             byte[] descBuf = new byte[7];
-            if (!ReadDescriptor(port, descBuf, 500, expectedSeq) ||
+            if (!ReadDescriptor(session, port, descBuf, 500, expectedSeq) ||
                 !RplidarProtocol.TryParseDescriptor(descBuf, out RplidarDescriptor infoDesc) ||
                 !RplidarProtocol.IsGetInfoDescriptor(in infoDesc))
             {
@@ -785,7 +971,7 @@ public static unsafe class LidarSerialSystem
             }
 
             byte[] infoPayload = new byte[20];
-            if (!ReadExactOffset(port, infoPayload, 0, 20, expectedSeq))
+            if (!ReadExactOffset(session, port, infoPayload, 0, 20, expectedSeq))
             {
                 return false;
             }
@@ -795,23 +981,23 @@ public static unsafe class LidarSerialSystem
             byte fwMajor = infoPayload[2];
             byte hwVer = infoPayload[3];
 
-            LogInfo($"RPLIDAR detected on {portName} @ {baudRate}bps (model=0x{model:X2}, fw={fwMajor}.{fwMinor}, hw={hwVer})");
+            LogInfo(session, $"RPLIDAR detected on {portName} @ {baudRate}bps (model=0x{model:X2}, fw={fwMajor}.{fwMinor}, hw={hwVer})");
 
             // 3. GET_HEALTH (0x52): if ProtectionStop (status == 2), send RESET (0x40) + wait 800ms
             int healthLen = RplidarProtocol.WriteGetHealth(cmdBuf);
             port.Write(cmdBuf, 0, healthLen);
-            if (ReadDescriptor(port, descBuf, 500, expectedSeq) &&
+            if (ReadDescriptor(session, port, descBuf, 500, expectedSeq) &&
                 RplidarProtocol.TryParseDescriptor(descBuf, out RplidarDescriptor healthDesc) &&
                 RplidarProtocol.IsGetHealthDescriptor(in healthDesc))
             {
                 byte[] healthPayload = new byte[3];
-                if (ReadExactOffset(port, healthPayload, 0, 3, expectedSeq) && healthPayload[0] == 2)
+                if (ReadExactOffset(session, port, healthPayload, 0, 3, expectedSeq) && healthPayload[0] == 2)
                 {
-                    LogWarn($"RPLIDAR {portName} reported ProtectionStop; sending RESET");
+                    LogWarn(session, $"RPLIDAR {portName} reported ProtectionStop; sending RESET");
 
                     int resetLen = RplidarProtocol.WriteReset(cmdBuf);
                     port.Write(cmdBuf, 0, resetLen);
-                    if (WaitCancellable(800, expectedSeq, wake))
+                    if (WaitCancellable(session, 800, expectedSeq))
                     {
                         return false;
                     }
@@ -821,12 +1007,17 @@ public static unsafe class LidarSerialSystem
             }
 
             // 4. Spin up motor via SET_MOTOR_PWM(660) = [A5 F0 02 94 02 C1] + stabilize 500ms
-            Volatile.Write(ref s_status, (int)LidarConnStatus.StartingMotor);
+            if (ShouldAbort(session, expectedSeq))
+            {
+                return false;
+            }
+
+            SetSessionStatusOnly(session, LidarConnStatus.StartingMotor);
             int pwmLen = RplidarProtocol.BuildSetMotorPwm(RplidarProtocol.DefaultMotorPwm, cmdBuf);
             port.Write(cmdBuf, 0, pwmLen);
             motorStarted = true;
 
-            if (WaitCancellable(500, expectedSeq, wake))
+            if (WaitCancellable(session, 500, expectedSeq))
             {
                 return true;
             }
@@ -837,7 +1028,7 @@ public static unsafe class LidarSerialSystem
             int scanLen = RplidarProtocol.WriteScan(cmdBuf);
             port.Write(cmdBuf, 0, scanLen);
 
-            if (!ReadDescriptor(port, descBuf, 500, expectedSeq) ||
+            if (!ReadDescriptor(session, port, descBuf, 500, expectedSeq) ||
                 !RplidarProtocol.TryParseDescriptor(descBuf, out RplidarDescriptor scanDesc) ||
                 !RplidarProtocol.IsScanDescriptor(in scanDesc))
             {
@@ -845,16 +1036,16 @@ public static unsafe class LidarSerialSystem
             }
 
             // Flush any residual bytes from a prior disconnected session before streaming new SCAN nodes
-            ClearRingBuffer(markParserReset: true);
+            ClearRingBufferForSession(session, markParserReset: true);
 
-            Volatile.Write(ref s_status, (int)LidarConnStatus.Streaming);
+            SetSessionStatusOnly(session, LidarConnStatus.Streaming);
             port.ReadTimeout = 250;
             int consecutiveTimeouts = 0;
 
-            LogInfo($"RPLIDAR streaming 5B SCAN on {portName} @ {baudRate}bps");
+            LogInfo(session, $"RPLIDAR streaming 5B SCAN on {portName} @ {baudRate}bps");
 
             // 6. Continuous streaming loop into ring buffer
-            while (!ShouldAbort(expectedSeq))
+            while (!ShouldAbort(session, expectedSeq))
             {
                 try
                 {
@@ -862,7 +1053,7 @@ public static unsafe class LidarSerialSystem
                     if (n > 0)
                     {
                         consecutiveTimeouts = 0;
-                        PushRingBytes(new ReadOnlySpan<byte>(readBuf, 0, n));
+                        PushRingBytes(session, new ReadOnlySpan<byte>(readBuf, 0, n));
                     }
                 }
                 catch (TimeoutException)
@@ -870,7 +1061,7 @@ public static unsafe class LidarSerialSystem
                     consecutiveTimeouts++;
                     if (consecutiveTimeouts >= 8) // ~2 seconds of silence -> disconnect & backoff
                     {
-                        LogWarn($"RPLIDAR stream timed out on {portName}; reconnecting");
+                        LogWarn(session, $"RPLIDAR stream timed out on {portName}; reconnecting");
                         streamTimedOut = true;
                         return false;
                     }
@@ -891,16 +1082,19 @@ public static unsafe class LidarSerialSystem
                 {
                     if (port.IsOpen)
                     {
-                        byte[] stopBuf = new byte[8];
-                        int sLen = RplidarProtocol.WriteStop(stopBuf);
-                        port.Write(stopBuf, 0, sLen);
-
-                        if (motorStarted)
+                        if (motorStarted || IsSessionActive(session))
                         {
-                            Thread.Sleep(10);
-                            int pwm0Len = RplidarProtocol.BuildSetMotorPwm(0, stopBuf);
-                            port.Write(stopBuf, 0, pwm0Len);
-                            port.DtrEnable = true;
+                            byte[] stopBuf = new byte[8];
+                            int sLen = RplidarProtocol.WriteStop(stopBuf);
+                            port.Write(stopBuf, 0, sLen);
+
+                            if (motorStarted)
+                            {
+                                Thread.Sleep(10);
+                                int pwm0Len = RplidarProtocol.BuildSetMotorPwm(0, stopBuf);
+                                port.Write(stopBuf, 0, pwm0Len);
+                                port.DtrEnable = true;
+                            }
                         }
 
                         port.Close();
@@ -919,7 +1113,7 @@ public static unsafe class LidarSerialSystem
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("macos")]
-    private static bool ReadDescriptor(SerialPort port, byte[] desc7, int timeoutMs, int expectedSeq)
+    private static bool ReadDescriptor(SessionState session, SerialPort port, byte[] desc7, int timeoutMs, int expectedSeq)
     {
         const int MaxStaleBytes = 256;
         long startTs = Stopwatch.GetTimestamp();
@@ -934,7 +1128,7 @@ public static unsafe class LidarSerialSystem
             port.ReadTimeout = Math.Clamp(timeoutMs, 50, 200);
             while (stale <= MaxStaleBytes)
             {
-                if (ShouldAbort(expectedSeq))
+                if (ShouldAbort(session, expectedSeq))
                 {
                     return false;
                 }
@@ -980,7 +1174,7 @@ public static unsafe class LidarSerialSystem
                         desc7[1] = RplidarProtocol.SyncByte2;
                         int remMs = Math.Max(100, timeoutMs - (int)((Stopwatch.GetTimestamp() - startTs) * 1000.0 / freq));
                         port.ReadTimeout = remMs;
-                        return ReadExactOffset(port, desc7, 2, 5, expectedSeq);
+                        return ReadExactOffset(session, port, desc7, 2, 5, expectedSeq);
                     }
                     else if (b == RplidarProtocol.SyncByte1)
                     {
@@ -1011,12 +1205,12 @@ public static unsafe class LidarSerialSystem
     [SupportedOSPlatform("windows")]
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("macos")]
-    private static bool ReadExactOffset(SerialPort port, byte[] dst, int offset, int count, int expectedSeq)
+    private static bool ReadExactOffset(SessionState session, SerialPort port, byte[] dst, int offset, int count, int expectedSeq)
     {
         int read = 0;
         while (read < count)
         {
-            if (ShouldAbort(expectedSeq))
+            if (ShouldAbort(session, expectedSeq))
             {
                 return false;
             }
@@ -1040,35 +1234,35 @@ public static unsafe class LidarSerialSystem
         return true;
     }
 
-    private static bool ShouldAbort(int expectedSeq)
+    private static bool ShouldAbort(SessionState session, int expectedSeq)
     {
-        if (Volatile.Read(ref s_stopRequested) != 0)
+        if (!IsSessionActive(session))
         {
             return true;
         }
 
         lock (s_ctrlLock)
         {
-            return s_reconnectSeq != expectedSeq;
+            return !IsSessionActive(session) || s_reconnectSeq != expectedSeq;
         }
     }
 
-    private static bool WaitCancellable(int delayMs, int expectedSeq, ManualResetEventSlim wake)
+    private static bool WaitCancellable(SessionState session, int delayMs, int expectedSeq)
     {
-        if (ShouldAbort(expectedSeq))
+        if (ShouldAbort(session, expectedSeq))
         {
             return true;
         }
 
         try
         {
-            wake.Wait(delayMs);
+            session.Wake.Wait(delayMs);
         }
         catch (ObjectDisposedException)
         {
             return true;
         }
 
-        return ShouldAbort(expectedSeq);
+        return ShouldAbort(session, expectedSeq);
     }
 }

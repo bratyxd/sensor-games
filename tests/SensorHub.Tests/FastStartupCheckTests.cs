@@ -299,6 +299,121 @@ public sealed class FastStartupCheckTests : IDisposable
             $"RunFastStartupCheck with log pruning took {report.ElapsedMs:F3} ms (expected < 10 ms).");
     }
 
+    [Fact]
+    public void Core5_StaleOldGuidBackupWithNoRefreshLock_CleanedSilentlyWithoutDemotingHealthyGame()
+    {
+        string dataDir = Path.Combine(_tempRoot, "core5_stale_old");
+        var state = new HubStateData();
+        state.Games.Add(CreateHealthyInstalledGame(dataDir, "healthy-game", bpackBytes: 4096));
+        Assert.True(HubStateStorage.SaveAtomic(dataDir, state));
+
+        // Simulate leftover <slug>.old.<guid8> and legacy <slug>.old left behind by transient AV lock AFTER clean refresh (NO refresh.lock)
+        string gameDir = HubStateStorage.GetGameDir(dataDir, "healthy-game");
+        string staleUniqueOld = gameDir + HubStateStorage.OldSuffix + ".a1b2c3d4";
+        string staleLegacyOld = gameDir + HubStateStorage.OldSuffix;
+        Directory.CreateDirectory(staleUniqueOld);
+        File.WriteAllText(Path.Combine(staleUniqueOld, "old.bin"), "stale1");
+        Directory.CreateDirectory(staleLegacyOld);
+        File.WriteAllText(Path.Combine(staleLegacyOld, "old.bin"), "stale2");
+
+        Assert.False(File.Exists(HubStateStorage.GetRefreshLockPath(dataDir)));
+
+        StartupCheckReport report = HubStateStorage.RunFastStartupCheck(dataDir, out HubStateData loaded);
+
+        Assert.False(report.RecoveredFromCrash);
+        Assert.False(report.HasBanner);
+        Assert.Equal(1, report.HealthyGames);
+        Assert.Empty(report.GamesNeedingRefresh);
+        Assert.Equal(InstalledGameStatus.Healthy, loaded.FindGame("healthy-game")!.Status);
+        Assert.False(Directory.Exists(staleUniqueOld));
+        Assert.False(Directory.Exists(staleLegacyOld));
+        Assert.Contains("healthy-game.old.a1b2c3d4", report.CleanedTempArtifacts);
+
+        // Conversely, if primary game dir is MISSING and <slug>.old.<guid8> exists, crash recovery MUST restore it!
+        string missingDir = Path.Combine(_tempRoot, "core5_restore_guid");
+        var state2 = new HubStateData();
+        state2.Games.Add(CreateHealthyInstalledGame(missingDir, "crashed-game", bpackBytes: 2048));
+        Assert.True(HubStateStorage.SaveAtomic(missingDir, state2));
+
+        string crashedGameDir = HubStateStorage.GetGameDir(missingDir, "crashed-game");
+        string uniqueBackupDir = crashedGameDir + HubStateStorage.OldSuffix + ".deadbeef";
+        Directory.Move(crashedGameDir, uniqueBackupDir);
+
+        StartupCheckReport r2 = HubStateStorage.RunFastStartupCheck(missingDir, out HubStateData recovered2);
+        Assert.True(r2.RecoveredFromCrash);
+        Assert.True(Directory.Exists(crashedGameDir));
+        Assert.False(Directory.Exists(uniqueBackupDir));
+        Assert.Contains("crashed-game", r2.RestoredBackupGames);
+        Assert.Equal(InstalledGameStatus.NeedsRefresh, recovered2.FindGame("crashed-game")!.Status);
+    }
+
+    [Fact]
+    public void Core6_BackupPreservedOnCorruptPrimary_EmptyEntryDllRejected_NonStringJsonFieldsSkipped()
+    {
+        // 1. Good .bak must NOT be overwritten with corrupt primary hub_state.json during backup recovery!
+        string dataDir = Path.Combine(_tempRoot, "core6_bak_preserve");
+        var state = new HubStateData();
+        state.Games.Add(CreateHealthyInstalledGame(dataDir, "preserved-game", bpackBytes: 1024));
+        Assert.True(HubStateStorage.SaveAtomic(dataDir, state));
+        state.LastRefreshUtc = "2026-12-29T01:00:00Z";
+        Assert.True(HubStateStorage.SaveAtomic(dataDir, state)); // populates hub_state.json.bak
+
+        string primaryPath = HubStateStorage.GetStatePath(dataDir);
+        string bakPath = primaryPath + ".bak";
+        Assert.True(File.Exists(bakPath));
+
+        File.WriteAllText(primaryPath, "{ CORRUPT PRIMARY !!!");
+
+        StartupCheckReport report = HubStateStorage.RunFastStartupCheck(dataDir, out HubStateData recovered);
+        Assert.True(report.RestoredFromBackupState);
+        Assert.Single(recovered.Games);
+
+        // Both primary AND .bak MUST now parse cleanly as valid state (never corrupt bytes in .bak!)
+        Assert.True(HubStateStorage.TryLoadFile(primaryPath, out HubStateData primaryAfter));
+        Assert.Single(primaryAfter.Games);
+        Assert.True(HubStateStorage.TryLoadFile(bakPath, out HubStateData bakAfter));
+        Assert.Single(bakAfter.Games);
+        Assert.Equal("preserved-game", bakAfter.Games[0].Id);
+
+        // 2. Empty/whitespace EntryDll MUST fail lightweight check -> NeedsRefresh
+        string emptyDllDir = Path.Combine(_tempRoot, "core6_empty_entrydll");
+        InstalledGameRecord recWithEmptyDll = CreateHealthyInstalledGame(emptyDllDir, "nodll-game", bpackBytes: 512);
+        recWithEmptyDll.EntryDll = "   ";
+        Assert.False(HubStateStorage.CheckGameFilesLightweight(HubStateStorage.GetGamesRootDir(emptyDllDir), recWithEmptyDll));
+
+        var emptyDllState = new HubStateData();
+        emptyDllState.Games.Add(recWithEmptyDll);
+        Assert.True(HubStateStorage.SaveAtomic(emptyDllDir, emptyDllState));
+        StartupCheckReport emptyDllReport = HubStateStorage.RunFastStartupCheck(emptyDllDir, out HubStateData checkedEmpty);
+        Assert.Contains("nodll-game", emptyDllReport.GamesNeedingRefresh);
+        Assert.Equal(InstalledGameStatus.NeedsRefresh, checkedEmpty.FindGame("nodll-game")!.Status);
+
+        // 3. Non-string values on string properties MUST be skipped cleanly without truncating subsequent fields!
+        byte[] stateJson = Encoding.UTF8.GetBytes(
+            """{"schemaVersion":1,"lastRefreshUtc":{"nested":"obj"},"catalogUrl":["arr"],"games":[{"id":"alpha","name":"Alpha","version":{"bad":1},"entryDll":"alpha.dll","status":123}]}""");
+        Assert.True(HubStateStorage.TryParse(stateJson, out HubStateData parsedState));
+        Assert.Single(parsedState.Games);
+        Assert.Equal("alpha", parsedState.Games[0].Id);
+        Assert.Equal("alpha.dll", parsedState.Games[0].EntryDll);
+
+        string validSha = new string('a', 64);
+        byte[] catalogJson = Encoding.UTF8.GetBytes(
+            $$"""{"schemaVersion":1,"generatedAt":{"bad":true},"hub":{"latestVersion":{"nested":1},"downloadUrl":"https://example.invalid/hub"},"games":[{"id":"alpha","name":"Alpha","version":"1.0.0","description":{"bad":2},"sha256":"{{validSha}}","downloadUrl":"/zips/alpha.zip"}]}""");
+        Assert.True(CatalogManifest.TryParse(catalogJson, out CatalogManifest parsedManifest, out string catErr), catErr);
+        Assert.NotNull(parsedManifest.Hub);
+        Assert.Equal("https://example.invalid/hub", parsedManifest.Hub!.DownloadUrl);
+        Assert.Single(parsedManifest.Games);
+        Assert.Equal("alpha", parsedManifest.Games[0].Id);
+
+        byte[] settingsJson = Encoding.UTF8.GetBytes(
+            """{"schemaVersion":1,"catalogUrl":{"nested":"bad","masterVolume":0.1},"masterVolume":0.75,"displayIndex":2,"feedbackAppId":[1,2,3]}""");
+        Assert.True(HubSettingsStorage.TryParse(settingsJson, out HubSettings parsedSettings));
+        Assert.Equal(0.75f, parsedSettings.MasterVolume, precision: 3);
+        Assert.Equal(2, parsedSettings.DisplayIndex);
+        Assert.Equal(HubVersion.DefaultCatalogUrl, parsedSettings.CatalogUrl);
+        Assert.Equal(string.Empty, parsedSettings.FeedbackAppId);
+    }
+
     private static InstalledGameRecord CreateHealthyInstalledGame(string dataDir, string gameId, int bpackBytes)
     {
         string gameDir = HubStateStorage.GetGameDir(dataDir, gameId);

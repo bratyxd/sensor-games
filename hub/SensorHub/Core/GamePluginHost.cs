@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using BringEngine.Assets.Bundles;
 using BringEngine.Audio;
+using BringEngine.Core.Handles;
 using BringEngine.Core.Logging;
 using BringEngine.Core.Memory;
 using BringEngine.Core.Threading;
@@ -155,6 +156,11 @@ public sealed unsafe class GamePluginHost : IDisposable
     private bool _prunedStaleShadows;
     private bool _disposed;
 
+    // Pre-game AudioState clip snapshot so failed Initialize/Upload or buggy Shutdown never leaks PCM buffers
+    private byte[]? _preGameAudioClipAlive;
+    private uint[]? _preGameAudioClipGens;
+    private int _preGameAudioMaxClips;
+
     public GamePluginHost(string dataDir)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(dataDir);
@@ -234,6 +240,21 @@ public sealed unsafe class GamePluginHost : IDisposable
             return false;
         }
 
+        if (!CatalogRefreshService.IsValidEntryType(manifest.EntryType, out string entryTypeErr))
+        {
+            error = $"Game '{manifest.Id}' has invalid entryType: {entryTypeErr}";
+            _lastError = error;
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(manifest.Thumbnail) &&
+            !CatalogRefreshService.TryResolveSafeRelativePath(fullGameDir, manifest.Thumbnail, out _, out _))
+        {
+            error = $"Game '{manifest.Id}' has unsafe thumbnail path '{manifest.Thumbnail}'.";
+            _lastError = error;
+            return false;
+        }
+
         if (!CatalogRefreshService.TryResolveEntryDllRelativePath(
                 fullGameDir,
                 manifest,
@@ -246,7 +267,12 @@ public sealed unsafe class GamePluginHost : IDisposable
             return false;
         }
 
-        string sourceDllPath = Path.Combine(fullGameDir, entryDllRel.Replace('/', Path.DirectorySeparatorChar));
+        if (!CatalogRefreshService.TryResolveSafeRelativePath(fullGameDir, entryDllRel, out string sourceDllPath, out _))
+        {
+            error = $"Resolved entry DLL path '{entryDllRel}' escapes game directory '{fullGameDir}'.";
+            _lastError = error;
+            return false;
+        }
 
         if (pipeline != null && hostTemplate.Gpu != null)
         {
@@ -257,7 +283,7 @@ public sealed unsafe class GamePluginHost : IDisposable
         string shadowDllPath;
         try
         {
-            shadowDir = CreateShadowCopyDirectory(manifest.Id, sourceDllPath, out shadowDllPath);
+            shadowDir = CreateShadowCopyDirectory(manifest.Id, fullGameDir, sourceDllPath, out shadowDllPath);
         }
         catch (Exception ex)
         {
@@ -267,6 +293,10 @@ public sealed unsafe class GamePluginHost : IDisposable
         }
 
         GameAssemblyLoadContext? alc = null;
+        ISensorGamePlugin? createdPlugin = null;
+        SensorGameHostContext initHost = default;
+        bool initStarted = false;
+        bool shutdownCalled = false;
         bool initialized = false;
 
         try
@@ -282,6 +312,8 @@ public sealed unsafe class GamePluginHost : IDisposable
                 _lastError = error;
                 return false;
             }
+
+            createdPlugin = plugin;
 
             // Allocate dedicated per-game isolated native arenas & managers
             _gameHostArena = LinearArena.Create(GameHostArenaBytes, StringId.Hash($"GameHost_{manifest.Id}").Value);
@@ -299,7 +331,10 @@ public sealed unsafe class GamePluginHost : IDisposable
             _returnToHubFlag = _gameHostArena.Alloc<byte>(1, 16);
             *_returnToHubFlag = 0;
 
-            SensorGameHostContext initHost = BuildHostContext(in hostTemplate, fullGameDir);
+            CapturePreGameAudioClipSnapshot(hostTemplate.Audio);
+
+            initHost = BuildHostContext(in hostTemplate, fullGameDir);
+            initStarted = true;
 
             bool ok;
             try
@@ -322,7 +357,8 @@ public sealed unsafe class GamePluginHost : IDisposable
                     _lastError = error;
                 }
 
-                // Cleanly roll back any partial scenes/bundles/allocations created during failed Initialize
+                // Cleanly roll back any partial scenes/bundles/audio/allocations created during failed Initialize
+                shutdownCalled = true;
                 try
                 {
                     plugin.Shutdown(in initHost);
@@ -355,6 +391,19 @@ public sealed unsafe class GamePluginHost : IDisposable
             LogErrorSafe(hostTemplate.Log, $"Failed loading game '{manifest.Id}': {ex}");
             error = $"Failed loading game '{manifest.Name}': {ex.Message}";
             _lastError = error;
+
+            if (createdPlugin != null && initStarted && !shutdownCalled)
+            {
+                shutdownCalled = true;
+                try
+                {
+                    createdPlugin.Shutdown(in initHost);
+                }
+                catch
+                {
+                }
+            }
+
             TeardownPerGameNativeResources(in hostTemplate, pipeline);
             return false;
         }
@@ -375,8 +424,9 @@ public sealed unsafe class GamePluginHost : IDisposable
                 }
 
                 _shadowDirsPendingCleanup.Add(shadowDir);
-                TryCleanupPendingShadowDirs();
             }
+
+            TryCleanupPendingShadowDirs();
         }
     }
 
@@ -394,6 +444,19 @@ public sealed unsafe class GamePluginHost : IDisposable
         return ctx;
     }
 
+    /// <summary>
+    /// Resets the active game's per-frame linear allocator once per render/logic frame
+    /// (rather than per fixed substep, so 0-substep frames reset cleanly and multi-substep
+    /// catch-up frames preserve frame-scoped allocations through ViewSync/ExtractRender).
+    /// </summary>
+    public void BeginGameFrame()
+    {
+        if (_gameAllocators != null)
+        {
+            _gameAllocators->BeginFrame();
+        }
+    }
+
     public void StepFixed(in SensorGameFrameInput input, float dt, LogState* log = null)
     {
         ISensorGamePlugin? plugin = _activePlugin;
@@ -404,11 +467,6 @@ public sealed unsafe class GamePluginHost : IDisposable
 
         try
         {
-            if (_gameAllocators != null)
-            {
-                _gameAllocators->BeginFrame();
-            }
-
             plugin.StepFixed(in input, dt);
         }
         catch (Exception ex)
@@ -608,6 +666,69 @@ public sealed unsafe class GamePluginHost : IDisposable
         }
     }
 
+    private void CapturePreGameAudioClipSnapshot(AudioState* audio)
+    {
+        _preGameAudioMaxClips = 0;
+        if (audio == null || audio->Active == 0 || audio->Clips == null || audio->ClipGens == null || audio->MaxClips <= 0)
+        {
+            return;
+        }
+
+        int maxClips = audio->MaxClips;
+        if (_preGameAudioClipAlive == null || _preGameAudioClipAlive.Length < maxClips)
+        {
+            _preGameAudioClipAlive = new byte[maxClips];
+            _preGameAudioClipGens = new uint[maxClips];
+        }
+
+        for (int i = 0; i < maxClips; i++)
+        {
+            _preGameAudioClipAlive[i] = audio->Clips[i].Alive;
+            _preGameAudioClipGens![i] = audio->ClipGens[i];
+        }
+
+        _preGameAudioMaxClips = maxClips;
+    }
+
+    private void UnloadNewlyLoadedGameAudioClips(AudioState* audio)
+    {
+        if (audio == null || audio->Active == 0 || audio->Clips == null || audio->ClipGens == null || audio->MaxClips <= 0)
+        {
+            _preGameAudioMaxClips = 0;
+            return;
+        }
+
+        int maxClips = audio->MaxClips;
+        for (int i = 0; i < maxClips; i++)
+        {
+            if (audio->Clips[i].Alive == 0)
+            {
+                continue;
+            }
+
+            uint gen = audio->ClipGens[i];
+            bool existedBeforeGame =
+                i < _preGameAudioMaxClips &&
+                _preGameAudioClipAlive != null &&
+                _preGameAudioClipGens != null &&
+                _preGameAudioClipAlive[i] != 0 &&
+                _preGameAudioClipGens[i] == gen;
+
+            if (!existedBeforeGame)
+            {
+                try
+                {
+                    AudioSystem.UnloadClip(audio, AudioClipHandle.Create((uint)i, gen));
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        _preGameAudioMaxClips = 0;
+    }
+
     private void TeardownPerGameNativeResources(in SensorGameHostContext hostTemplate, EnginePipelineState* pipeline)
     {
         if (pipeline != null && hostTemplate.Gpu != null)
@@ -617,13 +738,39 @@ public sealed unsafe class GamePluginHost : IDisposable
 
         if (_gameScenes != null && _gameBundles != null && hostTemplate.World != null && hostTemplate.EngineAllocators != null)
         {
+            // Unload each active scene individually inside a per-scene try/catch so one throwing OnUnload
+            // never leaks remaining SceneArenas or orphans their world entities/cameras.
+            for (int i = _gameScenes->MaxActiveScenes - 1; i >= 0; i--)
+            {
+                byte st = _gameScenes->ActiveScenes[i].Active;
+                if (st == 1 || st == 2)
+                {
+                    SceneId sceneHandle = _gameScenes->ActiveScenes[i].Handle;
+                    try
+                    {
+                        SceneSystem.UnloadScene(
+                            ref *_gameScenes,
+                            ref *hostTemplate.World,
+                            ref *hostTemplate.EngineAllocators,
+                            ref *_gameBundles,
+                            sceneHandle,
+                            hostTemplate.Log);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogErrorSafe(hostTemplate.Log, $"SceneSystem.UnloadScene({sceneHandle}) failed during game teardown: {ex.Message}");
+                    }
+                }
+            }
+
             try
             {
                 SceneSystem.UnloadAllScenes(
                     ref *_gameScenes,
                     ref *hostTemplate.World,
                     ref *hostTemplate.EngineAllocators,
-                    ref *_gameBundles);
+                    ref *_gameBundles,
+                    hostTemplate.Log);
             }
             catch (Exception ex)
             {
@@ -643,6 +790,9 @@ public sealed unsafe class GamePluginHost : IDisposable
             }
         }
 
+        // Belt-and-suspenders disposal of any owned per-scene / per-bundle native arenas that remained allocated
+        DisposeOwnedGameSceneAndBundleArenasDirect();
+
         if (hostTemplate.Audio != null)
         {
             try
@@ -652,6 +802,12 @@ public sealed unsafe class GamePluginHost : IDisposable
             catch
             {
             }
+
+            UnloadNewlyLoadedGameAudioClips(hostTemplate.Audio);
+        }
+        else
+        {
+            _preGameAudioMaxClips = 0;
         }
 
         if (hostTemplate.Gpu != null && hostTemplate.Gpu->Initialized != 0)
@@ -680,6 +836,48 @@ public sealed unsafe class GamePluginHost : IDisposable
         {
             _gameHostArena.Dispose();
             _hasGameHostArena = 0;
+        }
+    }
+
+    /// <summary>
+    /// Directly disposes any live native arenas owned inside <c>_gameScenes</c> and <c>_gameBundles</c>
+    /// WITHOUT dereferencing external <c>World*</c> or <c>EngineAllocators*</c> pointers (safe to run from <see cref="Dispose"/>
+    /// even if host engine allocators were already torn down).
+    /// </summary>
+    private void DisposeOwnedGameSceneAndBundleArenasDirect()
+    {
+        if (_hasGameHostArena == 0)
+        {
+            return;
+        }
+
+        if (_gameScenes != null && _gameScenes->ActiveScenes != null)
+        {
+            for (int i = 0; i < _gameScenes->MaxActiveScenes; i++)
+            {
+                if (_gameScenes->ActiveScenes[i].SceneArena.IsValid)
+                {
+                    _gameScenes->ActiveScenes[i].SceneArena.Dispose();
+                }
+
+                _gameScenes->ActiveScenes[i].Active = 0;
+            }
+
+            _gameScenes->ActiveCount = 0;
+        }
+
+        if (_gameBundles != null && _gameBundles->Bundles != null)
+        {
+            for (int i = 0; i < _gameBundles->Count; i++)
+            {
+                if (_gameBundles->Bundles[i].Arena.IsValid)
+                {
+                    _gameBundles->Bundles[i].Arena.Dispose();
+                }
+
+                _gameBundles->Bundles[i].Loaded = 0;
+                _gameBundles->Bundles[i].RefCount = 0;
+            }
         }
     }
 
@@ -766,8 +964,13 @@ public sealed unsafe class GamePluginHost : IDisposable
         return instance;
     }
 
-    private string CreateShadowCopyDirectory(string slug, string sourceDllPath, out string shadowDllPath)
+    private string CreateShadowCopyDirectory(string slug, string gameRootDir, string sourceDllPath, out string shadowDllPath)
     {
+        if (!CatalogRefreshService.IsPathStrictlyInsideDirectory(gameRootDir, sourceDllPath))
+        {
+            throw new InvalidDataException($"Entry DLL path '{sourceDllPath}' is outside game root '{gameRootDir}'.");
+        }
+
         PruneStaleShadowDirectoriesOnce();
 
         string safeSlug = SanitizeFolderSegment(slug);
@@ -784,6 +987,10 @@ public sealed unsafe class GamePluginHost : IDisposable
         {
             foreach (string file in Directory.EnumerateFiles(sourceDir, "*", SearchOption.TopDirectoryOnly))
             {
+                if (!CatalogRefreshService.IsPathStrictlyInsideDirectory(gameRootDir, file))
+                {
+                    continue;
+                }
                 string ext = Path.GetExtension(file);
                 if (!ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
                     !ext.Equals(".pdb", StringComparison.OrdinalIgnoreCase) &&
@@ -933,19 +1140,31 @@ public sealed unsafe class GamePluginHost : IDisposable
         _disposed = true;
         if (_hasGameHostArena != 0)
         {
+            // Dispose owned SceneArenas and Bundle Arenas directly without dereferencing external World*/EngineAllocators*
+            DisposeOwnedGameSceneAndBundleArenasDirect();
+
             if (_gameAllocators != null)
             {
                 _gameAllocators->Dispose();
                 _gameAllocators = null;
             }
 
+            _gameScenes = null;
+            _gameBundles = null;
+            _returnToHubFlag = null;
+
             _gameHostArena.Dispose();
             _hasGameHostArena = 0;
         }
 
         _activePlugin = null;
+        _activeManifest = null;
+        _activeGameRootDir = string.Empty;
+        _preGameAudioMaxClips = 0;
+
         if (_activeAlc != null)
         {
+            _unloadingContexts.Add(new WeakReference(_activeAlc));
             try
             {
                 _activeAlc.Unload();
@@ -955,6 +1174,12 @@ public sealed unsafe class GamePluginHost : IDisposable
             }
 
             _activeAlc = null;
+        }
+
+        if (!string.IsNullOrEmpty(_activeShadowDir))
+        {
+            _shadowDirsPendingCleanup.Add(_activeShadowDir);
+            _activeShadowDir = string.Empty;
         }
 
         TryCleanupPendingShadowDirs();

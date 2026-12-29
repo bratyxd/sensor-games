@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -584,6 +585,159 @@ public sealed class FeedbackClientServiceTests : IDisposable
         Assert.Equal("/v1/feedback", lastPath);
     }
 
+    [Fact]
+    public async Task Core7_HttpIoExceptionTimeoutCancellationDisposed_AndOversizedErrorBody_HandledSafely()
+    {
+        var req = new FeedbackSubmissionRequest
+        {
+            Title = "Resilience test title",
+            Description = "Testing IOException, timeout, cancellation, disposed client, and >64KB error bodies.",
+        };
+
+        // 1. IOException (base of HttpIOException in .NET 8+)
+        using (var ioHttp = new HttpClient(new FaultInjectingHttpHandler((_, _) => throw new IOException("Simulated stream reset"))))
+        using (var client = new FeedbackClientService(ioHttp))
+        {
+            FeedbackSubmitResult res = await client.SubmitAsync("https://example.invalid", req);
+            Assert.False(res.Ok);
+            Assert.Equal(0, res.HttpStatusCode);
+            Assert.Contains("Network I/O error", res.UserMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 2. HttpIOException specifically
+        using (var httpIoHttp = new HttpClient(new FaultInjectingHttpHandler((_, _) =>
+            throw new System.Net.Http.HttpIOException(System.Net.Http.HttpRequestError.ResponseEnded, "Premature response end"))))
+        using (var client = new FeedbackClientService(httpIoHttp))
+        {
+            FeedbackSubmitResult res = await client.SubmitAsync("https://example.invalid", req);
+            Assert.False(res.Ok);
+            Assert.Equal(0, res.HttpStatusCode);
+            Assert.Contains("Network I/O error", res.UserMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 3. Timeout (TaskCanceledException when caller token is NOT cancelled)
+        using (var timeoutHttp = new HttpClient(new FaultInjectingHttpHandler((_, _) =>
+            throw new TaskCanceledException("Simulated HTTP client timeout"))))
+        using (var client = new FeedbackClientService(timeoutHttp))
+        {
+            FeedbackSubmitResult res = await client.SubmitAsync("https://example.invalid", req);
+            Assert.False(res.Ok);
+            Assert.Contains("timed out", res.UserMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 4. Explicit caller cancellation
+        using (var cancelHttp = new HttpClient(new FaultInjectingHttpHandler(async (_, ct) =>
+        {
+            await Task.Delay(5000, ct).ConfigureAwait(false);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        })))
+        using (var client = new FeedbackClientService(cancelHttp))
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            FeedbackSubmitResult res = await client.SubmitAsync("https://example.invalid", req, ct: cts.Token);
+            Assert.False(res.Ok);
+            Assert.Contains("cancelled", res.UserMessage, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // 5. Disposed client returns retryable error cleanly without throwing ObjectDisposedException
+        var disposedClient = new FeedbackClientService();
+        disposedClient.Dispose();
+        FeedbackSubmitResult disposedRes = await disposedClient.SubmitAsync("https://example.invalid", req);
+        Assert.False(disposedRes.Ok);
+        Assert.Contains("closed", disposedRes.UserMessage, StringComparison.OrdinalIgnoreCase);
+
+        // 6. Oversized >64 KB error response body is capped strictly to MaxResponseBodyBytes
+        int streamBytesRead = 0;
+        using (var bigBodyHttp = new HttpClient(new FaultInjectingHttpHandler((_, _) =>
+        {
+            var resp = new HttpResponseMessage(HttpStatusCode.BadGateway)
+            {
+                Content = new StreamContent(new CountingZeroStream(512 * 1024, n => streamBytesRead += n)),
+            };
+            return Task.FromResult(resp);
+        })))
+        using (var client = new FeedbackClientService(bigBodyHttp))
+        {
+            FeedbackSubmitResult res = await client.SubmitAsync("https://example.invalid", req);
+            Assert.False(res.Ok);
+            Assert.Equal(502, res.HttpStatusCode);
+            Assert.True(streamBytesRead <= FeedbackClientService.MaxResponseBodyBytes,
+                $"Response read must be capped at {FeedbackClientService.MaxResponseBodyBytes}B, got {streamBytesRead}B.");
+        }
+    }
+
+    [Fact]
+    public unsafe void Core7_ReadLogTailSafeOver32Kb_EscapedPathRedaction_AndSingleGiganticLineWithoutNewlines()
+    {
+        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string escapedProfile = userProfile.Replace("\\", "\\\\");
+        string forwardProfile = userProfile.Replace('\\', '/');
+
+        // 1. JSON-escaped double-backslash path redaction
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            string rawJson = $"{{\"p1\":\"{escapedProfile}\\\\SensorHub\\\\engine.log\",\"p2\":\"{userProfile}\\a\",\"p3\":\"{forwardProfile}/b\"}}";
+            string redacted = FeedbackClientService.RedactUserHomePaths(rawJson);
+            Assert.DoesNotContain(userProfile, redacted, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(escapedProfile, redacted, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(forwardProfile, redacted, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("<USER_HOME>", redacted, StringComparison.Ordinal);
+        }
+
+        // 2. ReadLogTailSafe on >48 KB multi-byte UTF-8 log discards leading partial line AND redacts paths
+        string bigTailLog = Path.Combine(_tempRoot, "tail_over_32kb.log");
+        using (var sw = new StreamWriter(bigTailLog, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+        {
+            for (int i = 1; i <= 700; i++)
+            {
+                sw.WriteLine($"[INFO] TailLine={i:D4} utf8=\u65E5\u672C\u8A9E-caf\u00E9 jsonPath=\"{escapedProfile}\\\\SensorHub\" payload=0123456789abcdefghijklmnopqrstuvwxyz");
+            }
+        }
+
+        Assert.True(new FileInfo(bigTailLog).Length > 48 * 1024);
+        string tail = FeedbackClientService.ReadLogTailSafe(bigTailLog, maxLines: 5000);
+        Assert.StartsWith("[INFO] TailLine=", tail, StringComparison.Ordinal);
+        Assert.Contains("[INFO] TailLine=0700 ", tail, StringComparison.Ordinal);
+        Assert.DoesNotContain("\uFFFD", tail, StringComparison.Ordinal);
+        if (!string.IsNullOrWhiteSpace(userProfile))
+        {
+            Assert.DoesNotContain(escapedProfile, tail, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("<USER_HOME>", tail, StringComparison.Ordinal);
+        }
+
+        // 3. Single gigantic line (>600 KB) with ZERO newlines + small maxChars (< 512)
+        string singleLineLog = Path.Combine(_tempRoot, "single_gigantic_line.log");
+        var sb = new StringBuilder(620 * 1024);
+        sb.Append("HEAD_MARKER_");
+        while (sb.Length < 600 * 1024)
+        {
+            sb.Append("ABC\u65E5\u672C\u8A9E0123456789");
+        }
+
+        sb.Append("_TAIL_MARKER");
+        File.WriteAllText(singleLineLog, sb.ToString(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+        string readFullCap = FeedbackClientService.ReadSessionLogSafe(singleLineLog, activeLog: null, maxChars: FeedbackClientService.MaxLogTextLength);
+        Assert.True(readFullCap.Length <= FeedbackClientService.MaxLogTextLength);
+        Assert.StartsWith("HEAD_MARKER_", readFullCap, StringComparison.Ordinal);
+        Assert.EndsWith("_TAIL_MARKER", readFullCap, StringComparison.Ordinal);
+        Assert.DoesNotContain("\uFFFD", readFullCap, StringComparison.Ordinal);
+
+        string readSmallCap = FeedbackClientService.ReadSessionLogSafe(singleLineLog, activeLog: null, maxChars: 256);
+        Assert.True(readSmallCap.Length > 0 && readSmallCap.Length <= 256);
+        Assert.EndsWith("_TAIL_MARKER", readSmallCap, StringComparison.Ordinal);
+        Assert.DoesNotContain("\uFFFD", readSmallCap, StringComparison.Ordinal);
+
+        byte[] serialized = FeedbackClientService.SerializePayloadBounded(new FeedbackSubmissionRequest
+        {
+            Title = "Single line log test",
+            Description = "Ensuring single gigantic line without newlines serializes within 768 KB.",
+            LogText = readFullCap,
+        });
+        Assert.True(serialized.Length <= FeedbackClientService.MaxPayloadUtf8Bytes);
+    }
+
     private static unsafe string ReadSessionLogForTest(string logFilePath)
         => FeedbackClientService.ReadSessionLogSafe(logFilePath, activeLog: null);
 
@@ -680,5 +834,56 @@ internal sealed class FeedbackMockServer : IDisposable
         }
 
         _cts.Dispose();
+    }
+}
+
+internal sealed class FaultInjectingHttpHandler : HttpMessageHandler
+{
+    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> _handler;
+
+    public FaultInjectingHttpHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+    {
+        _handler = handler;
+    }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        => _handler(request, cancellationToken);
+}
+
+internal sealed class CountingZeroStream : Stream
+{
+    private readonly int _totalLength;
+    private readonly Action<int> _onRead;
+    private int _position;
+
+    public CountingZeroStream(int totalLength, Action<int> onRead)
+    {
+        _totalLength = totalLength;
+        _onRead = onRead;
+    }
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => _totalLength;
+    public override long Position { get => _position; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        int remaining = _totalLength - _position;
+        if (remaining <= 0)
+        {
+            return 0;
+        }
+
+        int n = Math.Min(count, remaining);
+        Array.Fill(buffer, (byte)'X', offset, n);
+        _position += n;
+        _onRead(n);
+        return n;
     }
 }

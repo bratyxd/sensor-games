@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering.Gpu;
@@ -8,6 +9,7 @@ using SensorGame.Sdk.Contracts;
 using SensorGame.Sdk.Debug;
 using SensorGame.Sdk.Wall;
 using TargetPop.Simulation;
+using TargetPop.View;
 using Xunit;
 
 namespace TargetPop.Tests;
@@ -28,6 +30,9 @@ public sealed unsafe class TargetPopSimTests
         Run(nameof(MultiHitSameTick_ProcessesAllSimultaneousBalls), suite.MultiHitSameTick_ProcessesAllSimultaneousBalls, ref passed, ref failed);
         Run(nameof(Determinism_ZeroGc_Diagnostics_AndZeroNativeLeaks), suite.Determinism_ZeroGc_Diagnostics_AndZeroNativeLeaks, ref passed, ref failed);
         Run(nameof(PlaytestRoundJson_ExecutesAndPassesAllAssertions), suite.PlaytestRoundJson_ExecutesAndPassesAllAssertions, ref passed, ref failed);
+        Run(nameof(VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3), suite.VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3, ref passed, ref failed);
+        Run(nameof(TitleKindergartenButton_TogglesModeAndEnforcesBounds), suite.TitleKindergartenButton_TogglesModeAndEnforcesBounds, ref passed, ref failed);
+        Run(nameof(ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues), suite.ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues, ref passed, ref failed);
 
         Console.WriteLine($"TargetPop.SimTests: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
@@ -381,6 +386,173 @@ public sealed unsafe class TargetPopSimTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes);
+    }
+
+    [Fact]
+    public void VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3()
+    {
+        const float virtualH = WallCalibration.DefaultVirtualHeight; // 720f
+        TargetPopTuning tuning = TargetPopTuning.Default();
+        Fix32 centerU = Fix32.Half;
+        Fix32 centerV = Fix32.Half;
+
+        ReadOnlySpan<float> aspects = stackalloc float[] { 16f / 9f, 1.5f, 4f / 3f };
+        ReadOnlySpan<Fix32> radii = stackalloc Fix32[] { tuning.CoralRadiusU, tuning.CyanRadiusU, tuning.GoldRadiusU };
+        ReadOnlySpan<float> maxPulses = stackalloc float[] { 1.035f, 1.035f, 1.065f };
+
+        for (int a = 0; a < aspects.Length; a++)
+        {
+            float aspect = aspects[a];
+            float virtualW = virtualH * aspect;
+            float targetScaleW = MathF.Min(virtualW, virtualH * 1.5f);
+
+            for (int r = 0; r < radii.Length; r++)
+            {
+                Fix32 radiusU = radii[r];
+                // Matches TargetPopViewSystems.SyncTargets visual diameter at full pop-in & peak pulse
+                float visualRadiusPx = radiusU.ToFloat() * targetScaleW * 0.92f * maxPulses[r];
+                float duEdge = visualRadiusPx / virtualW;
+                float dvEdge = visualRadiusPx / virtualH;
+                float diag = 0.70710678f;
+
+                // Top, bottom, left, right, and 4 diagonal visual rims must ALL register inside circular hitbox
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(Fix32.FromFloat(0.5f - duEdge), centerV, centerU, centerV, radiusU, out _), $"Left rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(Fix32.FromFloat(0.5f + duEdge), centerV, centerU, centerV, radiusU, out _), $"Right rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(centerU, Fix32.FromFloat(0.5f - dvEdge), centerU, centerV, radiusU, out _), $"Top rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(centerU, Fix32.FromFloat(0.5f + dvEdge), centerU, centerV, radiusU, out _), $"Bottom rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(Fix32.FromFloat(0.5f + duEdge * diag), Fix32.FromFloat(0.5f + dvEdge * diag), centerU, centerV, radiusU, out _), $"Diagonal rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TargetPopSystems.TryCircleDistanceSq(Fix32.FromFloat(0.5f - duEdge * diag), Fix32.FromFloat(0.5f - dvEdge * diag), centerU, centerV, radiusU, out _), $"Diagonal rim missed (aspect={aspect:F3}, rIdx={r})");
+
+                // Point clearly outside the circular hitbox must miss
+                Assert.False(TargetPopSystems.TryCircleDistanceSq(Fix32.FromFloat(0.5f + radiusU.ToFloat() + 0.01f), centerV, centerU, centerV, radiusU, out _));
+                Assert.False(TargetPopSystems.TryCircleDistanceSq(centerU, Fix32.FromFloat(0.5f + radiusU.ToFloat() * 1.5f + 0.01f), centerU, centerV, radiusU, out _));
+            }
+
+            // Wall-hittable buttons sized proportionally at 0.92x (up to 1.025x pulse) must stay strictly inside normalized hitboxes on 16:9, 3:2, and 4:3
+            AssertButtonEdgesInsideRect(TargetPopSystems.PlayBtnU, TargetPopSystems.PlayBtnV, TargetPopSystems.PlayBtnHalfW, TargetPopSystems.PlayBtnHalfH, virtualW, virtualH, maxW: 440f, maxH: 136f, pulse: 1.025f);
+            AssertButtonEdgesInsideRect(TargetPopSystems.KidsBtnU, TargetPopSystems.KidsBtnV, TargetPopSystems.KidsBtnHalfW, TargetPopSystems.KidsBtnHalfH, virtualW, virtualH, maxW: 400f, maxH: 92f, pulse: 1.0f);
+            AssertButtonEdgesInsideRect(TargetPopSystems.ReplayBtnU, TargetPopSystems.ReplayBtnV, TargetPopSystems.ReplayBtnHalfW, TargetPopSystems.ReplayBtnHalfH, virtualW, virtualH, maxW: 450f, maxH: 136f, pulse: 1.025f);
+        }
+    }
+
+    private static void AssertButtonEdgesInsideRect(
+        Fix32 cu,
+        Fix32 cv,
+        Fix32 halfW,
+        Fix32 halfH,
+        float virtualW,
+        float virtualH,
+        float maxW,
+        float maxH,
+        float pulse)
+    {
+        float hitW = halfW.ToFloat() * 2f * virtualW;
+        float hitH = halfH.ToFloat() * 2f * virtualH;
+        float visW = DetMath.Clamp(hitW * 0.92f, DetMath.Min(160f, hitW * 0.92f), maxW) * pulse;
+        float visH = DetMath.Clamp(hitH * 0.92f, DetMath.Min(64f, hitH * 0.92f), maxH) * pulse;
+        float du = (visW * 0.5f) / virtualW;
+        float dv = (visH * 0.5f) / virtualH;
+        float fcu = cu.ToFloat();
+        float fcv = cv.ToFloat();
+
+        Assert.True(TargetPopSystems.IsInsideRect(fcu - du, fcv, cu, cv, halfW, halfH));
+        Assert.True(TargetPopSystems.IsInsideRect(fcu + du, fcv, cu, cv, halfW, halfH));
+        Assert.True(TargetPopSystems.IsInsideRect(fcu, fcv - dv, cu, cv, halfW, halfH));
+        Assert.True(TargetPopSystems.IsInsideRect(fcu, fcv + dv, cu, cv, halfW, halfH));
+    }
+
+    [Fact]
+    public void TitleKindergartenButton_TogglesModeAndEnforcesBounds()
+    {
+        TargetPopTuning tuning = TargetPopTuning.Default();
+        TargetPopState sim = TargetPopState.Create(in tuning, 424242UL);
+        Fix32 dt = Fix32.FromRatio(1, 60);
+
+        Assert.Equal(TargetPopMode.Title, sim.Mode);
+        Assert.Equal((byte)0, sim.EffectiveKindergarten);
+
+        // Hit wall KIDS MODE button -> turns Kindergarten override ON
+        WallHitInput toggleHit = new WallHitInput
+        {
+            U = TargetPopSystems.KidsBtnU.ToFloat(),
+            V = TargetPopSystems.KidsBtnV.ToFloat(),
+            Source = WallHitSource.Lidar,
+            TickOrTimestamp = 1,
+        };
+        SensorGameFrameInput toggleFrame = MakeFrame(&toggleHit, 1, overlayOpen: false, kindergarten: false);
+        TargetPopSystems.StepFixed(ref sim, in toggleFrame, dt);
+        Assert.Equal((byte)1, sim.KindergartenOverride);
+        Assert.Equal((byte)1, sim.EffectiveKindergarten);
+
+        // Start round via PLAY button with override active -> every target strictly inside Kindergarten bounds
+        WallHitInput startHit = new WallHitInput
+        {
+            U = TargetPopSystems.PlayBtnU.ToFloat(),
+            V = TargetPopSystems.PlayBtnV.ToFloat(),
+            Source = WallHitSource.Lidar,
+            TickOrTimestamp = 2,
+        };
+        SensorGameFrameInput startFrame = MakeFrame(&startHit, 1, overlayOpen: false, kindergarten: false);
+        TargetPopSystems.StepFixed(ref sim, in startFrame, dt);
+        Assert.Equal(TargetPopMode.Playing, sim.Mode);
+        Assert.Equal((byte)1, sim.EffectiveKindergarten);
+
+        for (int i = 0; i < TargetPopState.MaxTargetSlots; i++)
+        {
+            if (sim.Targets[i].Active == 0)
+            {
+                continue;
+            }
+
+            float tv = sim.Targets[i].V.ToFloat();
+            Assert.True(tv >= tuning.KindergartenMinV.ToFloat() - 0.001f && tv <= tuning.KindergartenMaxV.ToFloat() + 0.001f);
+        }
+    }
+
+    [Fact]
+    public void ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues()
+    {
+        TargetPopTuning def = TargetPopTuning.Default();
+
+        // Nested objects & arrays under known keys must be skipped without leaking inner keys to top-level tuning
+        const string spoofJson = """
+        {
+          "round_duration_sec": { "coral_points": 9999, "gold_points": 8888 },
+          "max_active_targets": [1, { "cyan_points": 7777 }],
+          "unknown_nested": { "coral_points": 6666, "round_duration_sec": 10 },
+          "coral_points": 250
+        }
+        """;
+        TargetPopTuning parsedSpoof = TargetPopConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(spoofJson));
+        Assert.Equal(def.RoundDurationSec, parsedSpoof.RoundDurationSec);
+        Assert.Equal(def.MaxActiveTargets, parsedSpoof.MaxActiveTargets);
+        Assert.Equal(def.GoldPoints, parsedSpoof.GoldPoints);
+        Assert.Equal(def.CyanPoints, parsedSpoof.CyanPoints);
+        Assert.Equal(250, parsedSpoof.CoralPoints);
+
+        // Extreme out-of-range finite floats & ints must clamp cleanly without Fix32 overflow
+        const string extremeJson = """
+        {
+          "round_duration_sec": 1e30,
+          "spawn_interval_sec": -1e30,
+          "coral_radius_u": 1e300,
+          "cyan_drift_speed_u": -99999.5,
+          "coral_points": 999999999,
+          "gold_spawn_chance_pct": -50
+        }
+        """;
+        TargetPopTuning parsedExtreme = TargetPopConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(extremeJson));
+        Assert.Equal(Fix32.FromFloat(600f), parsedExtreme.RoundDurationSec);
+        Assert.Equal(Fix32.FromFloat(0.15f), parsedExtreme.SpawnIntervalSec);
+        Assert.Equal(Fix32.FromFloat(0.15f), parsedExtreme.CoralRadiusU);
+        Assert.Equal(Fix32.Zero, parsedExtreme.CyanDriftSpeedU);
+        Assert.Equal(10000, parsedExtreme.CoralPoints);
+        Assert.Equal(0, parsedExtreme.GoldSpawnChancePct);
+
+        // Non-object root JSON safely returns defaults
+        const string arrayRootJson = """[{"coral_points": 5000}]""";
+        TargetPopTuning parsedArray = TargetPopConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(arrayRootJson));
+        Assert.Equal(def.CoralPoints, parsedArray.CoralPoints);
     }
 
     private static string ResolvePlaytestScriptPath()

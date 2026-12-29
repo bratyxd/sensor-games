@@ -89,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_hub.ps1 -Updat
 
 - Uses `schemaVersion: 1` with atomic write-through saves and `.bak` fallback (`SensorGame.Sdk.Wall.WallCalibrationStorage`).
 - Game plugins **never** open COM ports directly; they receive normalized `WallHitInput (U, V)` coordinates from `SensorHub`.
-- Press `ESC` (or click the top-left Menu button) inside `SensorHub` or any running game to open the permanent overlay for **Reload WallPulse Settings**, **3x3 Calibration Crosshairs**, **Mouse Cursor / Test Click**, **Display Picker**, **Sound**, **Send Feedback**, and **Return to Hub**.
+- Press `ESC` (or click the top-right Menu button) inside `SensorHub` or any running game to open the permanent overlay for **Reload WallPulse Settings**, **3x3 Calibration Crosshairs**, **Mouse Cursor / Test Click**, **Display Picker**, **Sound**, **Send Feedback**, and **Return to Hub**.
 
 ---
 
@@ -138,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Gam
 
 ### Publish a GitHub Release
 
-Runs `export_game.ps1`, executes the game's `SimTests` suite, and creates/updates the GitHub Release `game-<slug>-v<ver>` uploading `<slug>-v<ver>.zip` and `SHA256SUMS.txt`:
+Executes the game's `SimTests` suite first (ensuring Bring SDK is present), then runs `export_game.ps1` and creates/updates the GitHub Release `game-<slug>-v<ver>` uploading `<slug>-v<ver>.zip` and `SHA256SUMS.txt`:
 
 ```powershell
 # Preview without calling GitHub:

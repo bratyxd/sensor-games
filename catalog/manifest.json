@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T21:26:02Z",
+  "generatedAt": "2026-12-29T22:04:25Z",
   "hub": {
-    "version": "0.1.0",
-    "sha256": "039306054621d3640c41645296406bc66c7a655ebb1547a55c807f9a088f6f98",
-    "sizeBytes": 49095883,
-    "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/hub-v0.1.0/sensor-hub-v0.1.0-win-x64.zip",
-    "releaseNotesUrl": "https://github.com/bratyxd/sensor-games/releases/tag/hub-v0.1.0",
-    "publishedAt": "2026-12-29T21:26:02Z"
+    "version": "0.2.0",
+    "sha256": "f470b77ae8db7ef222a84212cd515a1cdb5e98bffd6a84719a155f26020fe3c5",
+    "sizeBytes": 49132637,
+    "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/hub-v0.2.0/sensor-hub-v0.2.0-win-x64.zip",
+    "releaseNotesUrl": "https://github.com/bratyxd/sensor-games/releases/tag/hub-v0.2.0",
+    "publishedAt": "2026-12-29T22:04:25Z"
   },
   "games": [
     {
@@ -20,13 +20,13 @@
       "tags": ["arcade", "targets", "co-op", "kindergarten-friendly", "60s-round"],
       "entryType": "TargetPop.View.TargetPopPlugin",
       "entryDll": "TargetPop.dll",
-      "expectedDllBytes": 51712,
+      "expectedDllBytes": 52224,
       "bundleFiles": ["bundles/main.bpack"],
-      "sha256": "279231e40621f8101c18f112e9df6538e1ad0886a115293b9ca3077bde0c432e",
-      "sizeBytes": 281629,
+      "sha256": "f86247a04f2c543d727076f49e71a010fa0512e41f816837df8f7ee089800627",
+      "sizeBytes": 281885,
       "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/game-target-pop-v0.1.0/target-pop-v0.1.0.zip",
       "thumbnailUrl": "https://bratyxd.github.io/sensor-games/thumbnails/target-pop.png",
-      "publishedAt": "2026-12-29T21:25:37Z"
+      "publishedAt": "2026-12-29T22:03:56Z"
     }
   ]
 }

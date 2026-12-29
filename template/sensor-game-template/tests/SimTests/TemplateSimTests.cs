@@ -1,9 +1,11 @@
 using System;
 using System.IO;
+using System.Text;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
 using BringEngine.Rendering.Gpu;
 using GameTemplate.Simulation;
+using GameTemplate.View;
 using SensorGame.Sdk.Contracts;
 using SensorGame.Sdk.Debug;
 using SensorGame.Sdk.Wall;
@@ -26,6 +28,8 @@ public sealed unsafe class TemplateSimTests
         Run(nameof(RoundOver_AndWallReplayButton_RestartsCleanly), suite.RoundOver_AndWallReplayButton_RestartsCleanly, ref passed, ref failed);
         Run(nameof(Determinism_ZeroGc_AndZeroNativeLeaks), suite.Determinism_ZeroGc_AndZeroNativeLeaks, ref passed, ref failed);
         Run(nameof(PlaytestRoundJson_ExecutesAndPassesAllAssertions), suite.PlaytestRoundJson_ExecutesAndPassesAllAssertions, ref passed, ref failed);
+        Run(nameof(VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3), suite.VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3, ref passed, ref failed);
+        Run(nameof(ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues), suite.ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues, ref passed, ref failed);
 
         Console.WriteLine($"GameTemplate.SimTests: {passed} passed, {failed} failed.");
         return failed == 0 ? 0 : 1;
@@ -247,6 +251,108 @@ public sealed unsafe class TemplateSimTests
         }
 
         Assert.Equal(0L, NativeMemoryTracker.LiveBytes);
+    }
+
+    [Fact]
+    public void VisualRadiusEdges_RegisterAsHits_Across16x9_3x2_And_4x3()
+    {
+        const float virtualH = WallCalibration.DefaultVirtualHeight; // 720f
+        TemplateTuning tuning = TemplateTuning.Default();
+        Fix32 centerU = Fix32.Half;
+        Fix32 centerV = Fix32.Half;
+
+        ReadOnlySpan<float> aspects = stackalloc float[] { 16f / 9f, 1.5f, 4f / 3f };
+        ReadOnlySpan<Fix32> radii = stackalloc Fix32[]
+        {
+            tuning.TargetRadiusU,
+            tuning.TargetRadiusU * tuning.KindergartenRadiusScale,
+        };
+
+        for (int a = 0; a < aspects.Length; a++)
+        {
+            float aspect = aspects[a];
+            float virtualW = virtualH * aspect;
+            float targetScaleW = MathF.Min(virtualW, virtualH * 1.5f);
+
+            for (int r = 0; r < radii.Length; r++)
+            {
+                Fix32 radiusU = radii[r];
+                // Matches TemplateViewSystems.SyncView visual diameter at peak pulse (1.04x)
+                float visualRadiusPx = radiusU.ToFloat() * targetScaleW * 0.92f * 1.04f;
+                float duEdge = visualRadiusPx / virtualW;
+                float dvEdge = visualRadiusPx / virtualH;
+                float diag = 0.70710678f;
+
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(Fix32.FromFloat(0.5f - duEdge), centerV, centerU, centerV, radiusU), $"Left rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(Fix32.FromFloat(0.5f + duEdge), centerV, centerU, centerV, radiusU), $"Right rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(centerU, Fix32.FromFloat(0.5f - dvEdge), centerU, centerV, radiusU), $"Top rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(centerU, Fix32.FromFloat(0.5f + dvEdge), centerU, centerV, radiusU), $"Bottom rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(Fix32.FromFloat(0.5f + duEdge * diag), Fix32.FromFloat(0.5f + dvEdge * diag), centerU, centerV, radiusU), $"Diagonal rim missed (aspect={aspect:F3}, rIdx={r})");
+                Assert.True(TemplateSimSystems.IsHitInsideCircle(Fix32.FromFloat(0.5f - duEdge * diag), Fix32.FromFloat(0.5f - dvEdge * diag), centerU, centerV, radiusU), $"Diagonal rim missed (aspect={aspect:F3}, rIdx={r})");
+
+                // Point clearly outside the circular hitbox must miss
+                Assert.False(TemplateSimSystems.IsHitInsideCircle(Fix32.FromFloat(0.5f + radiusU.ToFloat() + 0.01f), centerV, centerU, centerV, radiusU));
+                Assert.False(TemplateSimSystems.IsHitInsideCircle(centerU, Fix32.FromFloat(0.5f + radiusU.ToFloat() * 1.5f + 0.01f), centerU, centerV, radiusU));
+            }
+
+            // Replay button visual extents stay strictly inside normalized hitbox on 16:9, 3:2, and 4:3
+            float hitW = TemplateSimSystems.ReplayBtnHalfW.ToFloat() * 2f * virtualW;
+            float hitH = TemplateSimSystems.ReplayBtnHalfH.ToFloat() * 2f * virtualH;
+            float visW = DetMath.Clamp(hitW * 0.92f, DetMath.Min(160f, hitW * 0.92f), 380f);
+            float visH = DetMath.Clamp(hitH * 0.92f, DetMath.Min(64f, hitH * 0.92f), 120f);
+            float duBtn = (visW * 0.5f) / virtualW;
+            float dvBtn = (visH * 0.5f) / virtualH;
+            float rcu = TemplateSimSystems.ReplayBtnCenterU.ToFloat();
+            float rcv = TemplateSimSystems.ReplayBtnCenterV.ToFloat();
+
+            Assert.True(TemplateSimSystems.IsInsideReplayButton(rcu - duBtn, rcv));
+            Assert.True(TemplateSimSystems.IsInsideReplayButton(rcu + duBtn, rcv));
+            Assert.True(TemplateSimSystems.IsInsideReplayButton(rcu, rcv - dvBtn));
+            Assert.True(TemplateSimSystems.IsInsideReplayButton(rcu, rcv + dvBtn));
+        }
+    }
+
+    [Fact]
+    public void ConfigLoader_SkipsNestedObjectsArrays_AndClampsExtremeValues()
+    {
+        TemplateTuning def = TemplateTuning.Default();
+
+        // Nested objects & arrays under known keys must be skipped without leaking inner keys
+        const string spoofJson = """
+        {
+          "round_duration_sec": { "hit_points": 9999, "ripple_lifetime_sec": 3.5 },
+          "target_radius_u": [0.1, { "hit_points": 8888 }],
+          "unknown_nested": { "round_duration_sec": 12, "hit_points": 7777 },
+          "hit_points": 250
+        }
+        """;
+        TemplateTuning parsedSpoof = TemplateConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(spoofJson));
+        Assert.Equal(def.RoundDurationSec, parsedSpoof.RoundDurationSec);
+        Assert.Equal(def.TargetRadiusU, parsedSpoof.TargetRadiusU);
+        Assert.Equal(def.RippleLifetimeSec, parsedSpoof.RippleLifetimeSec);
+        Assert.Equal(250, parsedSpoof.HitPoints);
+
+        // Extreme out-of-range floats & ints must clamp cleanly without Fix32 overflow
+        const string extremeJson = """
+        {
+          "round_duration_sec": 1e30,
+          "target_radius_u": 1e300,
+          "kindergarten_radius_scale": -1e20,
+          "hit_points": 999999999,
+          "ripple_lifetime_sec": 1e30
+        }
+        """;
+        TemplateTuning parsedExtreme = TemplateConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(extremeJson));
+        Assert.Equal(Fix32.FromFloat(600f), parsedExtreme.RoundDurationSec);
+        Assert.Equal(Fix32.FromFloat(0.30f), parsedExtreme.TargetRadiusU);
+        Assert.Equal(Fix32.FromFloat(1.0f), parsedExtreme.KindergartenRadiusScale);
+        Assert.Equal(10000, parsedExtreme.HitPoints);
+        Assert.Equal(5.0f, parsedExtreme.RippleLifetimeSec);
+
+        // Non-object root JSON safely returns defaults
+        const string arrayRootJson = """[{"hit_points": 5000}]""";
+        TemplateTuning parsedArray = TemplateConfigLoader.ParseOrDefault(Encoding.UTF8.GetBytes(arrayRootJson));
+        Assert.Equal(def.HitPoints, parsedArray.HitPoints);
     }
 
     private static string ResolvePlaytestScriptPath()

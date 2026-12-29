@@ -45,7 +45,7 @@ sensor-games/
 │   ├── capture_thumbnail.ps1         # Runs SensorHub --hidden --capture-thumbnail to save 640x360 in-game PNG
 │   ├── export_game.ps1               # Packs .bpack, enforces 0 loose textures, builds deterministic plugin zip
 │   ├── build_hub.ps1                 # Publishes SensorHub win-x64 ReadyToRun single-file archive + SHA256SUMS
-│   ├── publish_game.ps1              # Runs export + SimTests + creates/updates GitHub Release game-<slug>-v<ver>
+│   ├── publish_game.ps1              # Runs SimTests + export + creates/updates GitHub Release game-<slug>-v<ver>
 │   └── deploy_feedback_worker.ps1    # Interactive Cloudflare Worker + D1 + secret deployment helper
 ├── docs/
 │   ├── architecture.md               # This document
@@ -76,7 +76,7 @@ The plugin boundary is `ISensorGamePlugin`:
 - `Initialize(in SensorGameHostContext host, string gameRootDir)` — allocates game state in the per-game arena, loads `.bpack` bundles, resolves asset handles once.
 - `StepFixed(in SensorGameFrameInput input, float dt)` — deterministic fixed-timestep simulation consuming `input.Hits` (`ReadOnlySpan<WallHitInput>`). Freezes simulation and ignores wall hits whenever `input.RuntimeFlags.IsOverlayOpen` is `true`.
 - `ViewSync(in SensorGameHostContext host, float alpha)` — reads simulation state/events and updates pooled visuals/audio without mutating gameplay truth.
-- `ExtractRender(in SensorGameHostContext host, float alpha)` — submits render commands to `host.OutputRenderPacket`.
+- `ExtractRender(in SensorGameHostContext host, float alpha)` — pre-extraction Logic-Thread hook executed after `ViewSync` and before Hub extracts the shared `RenderPacket`; updates `*host.ActiveLighting`, `*host.ActivePostFx`, `*host.ActiveClearColor`, or final render transforms (`host.OutputRenderPacket` is reserved/null in `SensorHub`).
 - `TryGetMetric(ReadOnlySpan<char> field, out double value)` — zero-reflection metrics for deterministic `playtest/round.json` assertions.
 - `WriteDiagnostics(Span<char> destination)` — zero-GC reproducible state snapshot (game id/version, seed, tick, score, entity counts, recent wall hits; strictly zero PII) attached to Feedback submissions.
 - `Shutdown(in SensorGameHostContext host)` — explicitly stops/unloads all game-owned `AudioSystem` clips/voices/streams and custom `ShaderHandle`s.
@@ -189,9 +189,9 @@ All persistent Hub files live under `%LOCALAPPDATA%\SensorHub\` (overridable wit
 `services/feedback-worker/` is a zero-cost Cloudflare Worker + D1 SQLite + Resend HTTPS relay:
 
 - **Atomic Feedback IDs**: `INSERT INTO feedback (...) RETURNING id` on D1 `INTEGER PRIMARY KEY AUTOINCREMENT` guarantees strictly unique sequential IDs (`#1`, `#2`, `#3`, ...) even under concurrent bursts.
-- **Abuse controls**: Strict JSON parsing, 32 KB streaming body limit, field-length caps, optional `X-App-Id` header check, and D1 sliding-window per-IP rate limiting (SHA-256 salted IP hash; default 5 submissions / 10 minutes).
+- **Abuse controls**: Strict JSON parsing, 768 KB (`786,432`-byte) streaming body limit, field-length caps, optional `X-App-Id` header check, and D1 sliding-window per-IP rate limiting (SHA-256 salted IP hash; default 5 submissions / 10 minutes).
 - **Strict non-disclosure**: The recipient inbox (`FEEDBACK_TO_EMAIL`) and `RESEND_API_KEY` exist **only** in Cloudflare Worker Secrets — never committed to Git, never embedded in `SensorHub.exe`, and never echoed in any HTTP response or error body.
-- **Diagnostics attachment**: When the operator leaves **Include Diagnostics** enabled in the Hub modal, `SensorHub` attaches the active game's zero-GC `WriteDiagnostics` snapshot, Hub version, LiDAR status, and recent `engine.log` tail (zero PII) so reported bugs can be replayed deterministically with `playtest/round.json`.
+- **Diagnostics & session log attachment + 30-day retention**: When the operator leaves **Include Diagnostics** enabled in the Hub modal, `SensorHub` attaches the active game's zero-GC `WriteDiagnostics` snapshot, Hub version, LiDAR status, and the current-session `engine.log` via `logText` (up to **512 KB** UTF-8 with Head+Tail crop for oversized logs, redacted of user home paths / zero PII). The Worker emails the full diagnostics alongside the verbatim `feedback-<id>-engine.log` attachment (with recent `[ERROR]`/`[WARN]`/`[FATAL]` lines extracted inline), stores only a compact `<= 1,024`-char diagnostics summary in D1 (never storing `logText` in D1), and automatically prunes `feedback` rows older than 30 days (and `rate_limits` older than 24 hours) via a daily Cloudflare Cron Trigger (`0 3 * * *` UTC) plus non-blocking opportunistic `ctx.waitUntil` cleanup.
 
 See [docs/feedback-deploy.md](./feedback-deploy.md) for the complete deployment guide and API contract.
 

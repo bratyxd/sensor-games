@@ -12,4 +12,4 @@ Canonical starter template for Bring Engine v0.26.0 interactive-wall sensor game
 - `assets/tuning.json`: Shipped data-driven tuning parameters.
 - `tests/SimTests/SimTests.csproj`: Compiles `src/Simulation/` alone; supports both `dotnet test` and `dotnet run`.
 - `playtest/round.json`: Deterministic `wall_hit (u, v)`, `wait_ticks`, and `assert_metric` playtest script.
-- `thumbnail.png`: 480x270 Hub catalog card image kept at game root (outside `assets/` and `bundles/`).
+- `thumbnail.png`: 640x360 (16:9) Hub catalog card in-game screenshot kept at game root (outside `assets/` and `bundles/`).

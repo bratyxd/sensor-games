@@ -3,10 +3,10 @@
 This service relays user feedback from **Sensor Wall Hub** to your private inbox using the **Cloudflare `cf` 1.0 CLI** (`cloudflare.config.ts`) + **Cloudflare D1 SQLite** + **Resend HTTPS API**, with:
 
 - **Strictly atomic Feedback IDs (`#1`, `#2`, `#3`, …)** backed by Cloudflare D1 SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT` with `INSERT ... RETURNING id`). IDs remain strictly monotonic forever—even after old rows are pruned.
-- **Full log file attachments + compact D1 storage**: optional `logText` (up to 512 KB UTF-8) is attached verbatim as `feedback-<id>-engine.log` in the Resend email (Base64) with up to 60 recent `[ERROR]`/`[WARN]` lines extracted inline, while `logText` is **never** stored in D1 and D1 `diagnostics` is capped to a compact `<= 1,024`-char summary.
+- **Full log file attachments + compact D1 storage**: optional `logText` (up to 512 KB UTF-8) is attached verbatim as `feedback-<id>-engine.log` in the Resend email (Base64) with up to 60 recent `[FATAL]`/`[ERROR]`/`[WARN ]` lines extracted inline, while `logText` is **never** stored in D1 and D1 `diagnostics` is capped to a compact `<= 1,024`-char summary.
 - **Automatic 30-day D1 retention cleanup**: a daily Cloudflare Cron Trigger (`0 3 * * *` UTC, configurable via `RETENTION_DAYS = "30"`) plus non-blocking opportunistic `ctx.waitUntil` cleanup on `POST /v1/feedback` automatically deletes `feedback` rows older than 30 days and `rate_limits` rows older than 24 hours.
 - **Strict recipient privacy**: your destination email address is **never** committed to git, `cloudflare.config.ts`, the Hub `.exe`, or any HTTP response/error body. It lives exclusively in Cloudflare Worker Secrets (`FEEDBACK_TO_EMAIL`).
-- **Abuse protection**: strict JSON & field-length validation, 768 KB request cap, and D1-backed sliding-window per-IP rate limiting (5 submissions per 10 minutes per SHA-256-hashed IP).
+- **Abuse protection**: strict JSON & field-length validation, 768 KB request cap, and D1-backed sliding-window per-IP rate limiting (5 submissions per 10 minutes per SHA-256-hashed IP, trusting only `CF-Connecting-IP` in production).
 - **$0/month free tier**: Cloudflare Workers (100k req/day) + D1 SQLite + Resend (3,000 emails/month, 100/day).
 
 ---
@@ -175,7 +175,7 @@ https://sensor-games-feedback.<your-subdomain>.workers.dev/v1/feedback
     "gameVersion": "optional version string (max 64 chars)",
     "hubVersion": "optional Hub version string (max 64 chars)",
     "diagnostics": "optional structured diagnostics snapshot (max 16000 chars; full text emailed, compact <= 1024-char summary stored in D1)",
-    "logText": "optional full session engine log (max 524288 chars / 512 KB; attached verbatim as feedback-<id>-engine.log via Resend + latest 60 [ERROR]/[WARN] lines inline, NEVER stored in D1)"
+    "logText": "optional full session engine log (max 524288 chars / 512 KB; attached verbatim as feedback-<id>-engine.log via Resend + latest 60 [FATAL]/[ERROR]/[WARN ] lines inline, NEVER stored in D1)"
   }
   ```
 - **Backwards compatibility**: `logText` is optional; omitting it produces the classic email without an attachment.

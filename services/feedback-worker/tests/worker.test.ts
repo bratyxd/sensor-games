@@ -10,6 +10,7 @@ import {
 } from "../src/email";
 import { D1_DIAGNOSTICS_MAX_LENGTH, handleRequest } from "../src/handler";
 import worker from "../src/index";
+import { extractClientIp } from "../src/rateLimit";
 import { pruneExpiredRecords } from "../src/retention";
 import type { Env, ExecutionContextLike, FetchLike } from "../src/types";
 import { LOG_TEXT_MAX_LENGTH, MAX_BODY_BYTES } from "../src/validation";
@@ -238,7 +239,7 @@ function createTestEnv(db: D1Database, overrides?: Partial<Env>): Env {
 function makeFeedbackRequest(
   payload: unknown,
   options?: {
-    ip?: string;
+    ip?: string | null;
     contentType?: string | null;
     appId?: string;
     rawBody?: string | ReadableStream<Uint8Array> | null;
@@ -251,7 +252,9 @@ function makeFeedbackRequest(
   if (options?.contentType !== null) {
     headers.set("Content-Type", options?.contentType ?? "application/json");
   }
-  if (options?.ip !== undefined) {
+  if (options?.ip === null) {
+    // Explicitly omit CF-Connecting-IP header.
+  } else if (options?.ip !== undefined) {
     headers.set("CF-Connecting-IP", options.ip);
   } else {
     headers.set("CF-Connecting-IP", "203.0.113.10");
@@ -808,6 +811,181 @@ describe("Per-IP Sliding Window Rate Limiting", () => {
     expect(statuses.filter((s) => s === 429)).toHaveLength(5);
     expect(calls).toHaveLength(5);
   });
+
+  it("ignores spoofed X-Forwarded-For in production when CF-Connecting-IP is absent while enforcing per-IP limits via CF-Connecting-IP", async () => {
+    // Unit-level header extraction checks across production, unset, test, and development.
+    const xffOnlyReq = new Request(
+      "https://feedback.example.workers.dev/v1/feedback",
+      {
+        method: "POST",
+        headers: { "X-Forwarded-For": "198.51.100.1, 10.0.0.1" },
+      },
+    );
+    expect(extractClientIp(xffOnlyReq, { ENVIRONMENT: "production" })).toBe(
+      "unknown",
+    );
+    expect(extractClientIp(xffOnlyReq, {})).toBe("unknown");
+    expect(extractClientIp(xffOnlyReq)).toBe("unknown");
+    expect(extractClientIp(xffOnlyReq, { ENVIRONMENT: "test" })).toBe(
+      "198.51.100.1",
+    );
+    expect(extractClientIp(xffOnlyReq, { ENVIRONMENT: "development" })).toBe(
+      "198.51.100.1",
+    );
+
+    const bothHeadersReq = new Request(
+      "https://feedback.example.workers.dev/v1/feedback",
+      {
+        method: "POST",
+        headers: {
+          "CF-Connecting-IP": "203.0.113.5",
+          "X-Forwarded-For": "198.51.100.1",
+        },
+      },
+    );
+    expect(extractClientIp(bothHeadersReq, { ENVIRONMENT: "production" })).toBe(
+      "203.0.113.5",
+    );
+
+    // End-to-end production rate-limit check: rotating X-Forwarded-For without
+    // CF-Connecting-IP shares the single "unknown" bucket and cannot bypass limits.
+    const db = createInMemoryD1();
+    const prodEnv = createTestEnv(db.d1, {
+      ENVIRONMENT: "production",
+      RATE_LIMIT_MAX_REQUESTS: "2",
+    });
+    const { fetchFn, calls } = createMockResendFetch();
+    const now = () => 1_750_000_000_000;
+
+    const firstSpoof = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Spoofed XFF #1",
+          description: "Request without CF-Connecting-IP using first spoofed XFF.",
+        },
+        { ip: null, extraHeaders: { "X-Forwarded-For": "198.51.100.10" } },
+      ),
+      prodEnv,
+      { fetchFn, now },
+    );
+    expect(firstSpoof.status).toBe(201);
+
+    const secondSpoof = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Spoofed XFF #2",
+          description: "Request without CF-Connecting-IP using second spoofed XFF.",
+        },
+        { ip: null, extraHeaders: { "X-Forwarded-For": "198.51.100.11" } },
+      ),
+      prodEnv,
+      { fetchFn, now },
+    );
+    expect(secondSpoof.status).toBe(201);
+
+    // 3rd request with a brand-new spoofed X-Forwarded-For still hits the "unknown" limit -> 429.
+    const thirdSpoof = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Spoofed XFF #3 blocked",
+          description: "Rotating X-Forwarded-For must not bypass production rate limiting.",
+        },
+        { ip: null, extraHeaders: { "X-Forwarded-For": "198.51.100.12" } },
+      ),
+      prodEnv,
+      { fetchFn, now },
+    );
+    expect(thirdSpoof.status).toBe(429);
+
+    const spoofRows = db.sqlite
+      .prepare("SELECT client_ip_hash FROM feedback ORDER BY id ASC")
+      .all() as Array<{ client_ip_hash: string }>;
+    expect(spoofRows).toHaveLength(2);
+    expect(spoofRows[0]!.client_ip_hash).toBe(spoofRows[1]!.client_ip_hash);
+
+    // Requests with real CF-Connecting-IP still enforce independent per-IP rate limits in production.
+    for (let i = 1; i <= 2; i += 1) {
+      const res = await handleRequest(
+        makeFeedbackRequest(
+          {
+            title: `Real CF IP #${i}`,
+            description: `Production request ${i} carrying authentic CF-Connecting-IP.`,
+          },
+          {
+            ip: "203.0.113.88",
+            extraHeaders: { "X-Forwarded-For": `198.51.100.${50 + i}` },
+          },
+        ),
+        prodEnv,
+        { fetchFn, now },
+      );
+      expect(res.status).toBe(201);
+    }
+
+    const cfIpBlocked = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Real CF IP #3 blocked",
+          description: "Third request from same CF-Connecting-IP must be rate-limited.",
+        },
+        {
+          ip: "203.0.113.88",
+          extraHeaders: { "X-Forwarded-For": "198.51.100.99" },
+        },
+      ),
+      prodEnv,
+      { fetchFn, now },
+    );
+    expect(cfIpBlocked.status).toBe(429);
+
+    const otherCfIp = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Other CF IP allowed",
+          description: "Different CF-Connecting-IP keeps its own production rate-limit bucket.",
+        },
+        { ip: "203.0.113.89" },
+      ),
+      prodEnv,
+      { fetchFn, now },
+    );
+    expect(otherCfIp.status).toBe(201);
+    expect(calls).toHaveLength(5);
+
+    // Meanwhile in development, X-Forwarded-For fallback continues to separate client buckets.
+    const devDb = createInMemoryD1();
+    const devEnv = createTestEnv(devDb.d1, {
+      ENVIRONMENT: "development",
+      RATE_LIMIT_MAX_REQUESTS: "1",
+    });
+    const devMock = createMockResendFetch();
+
+    const devA = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Dev XFF A",
+          description: "Local development request from client A via X-Forwarded-For.",
+        },
+        { ip: null, extraHeaders: { "X-Forwarded-For": "198.51.100.201" } },
+      ),
+      devEnv,
+      { fetchFn: devMock.fetchFn, now },
+    );
+    expect(devA.status).toBe(201);
+
+    const devB = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Dev XFF B",
+          description: "Local development request from client B via X-Forwarded-For.",
+        },
+        { ip: null, extraHeaders: { "X-Forwarded-For": "198.51.100.202" } },
+      ),
+      devEnv,
+      { fetchFn: devMock.fetchFn, now },
+    );
+    expect(devB.status).toBe(201);
+  });
 });
 
 describe("Resend Email Formatting and Secret Routing", () => {
@@ -1082,6 +1260,82 @@ describe("Full Log File Attachment & Compact D1 Storage", () => {
     expect(blankLogRes.status).toBe(201);
     expect(calls).toHaveLength(2);
     expect(calls[1]!.body.attachments).toBeUndefined();
+  });
+
+  it("captures Bring Engine padded [WARN ], [ERROR], and [FATAL] log lines inline in email text & HTML while excluding [INFO ]", async () => {
+    const db = createInMemoryD1();
+    const env = createTestEnv(db.d1);
+    const { fetchFn, calls } = createMockResendFetch();
+
+    const bringEngineLog = [
+      "2026-05-15T12:00:00.001Z [INFO ] Engine: Boot sequence started",
+      "2026-05-15T12:00:01.120Z [WARN ] LidarSerial: Checksum mismatch on packet #42, retrying",
+      "2026-05-15T12:00:02.450Z [ERROR] AssetLoader: Missing texture <coral.bpack>",
+      "2026-05-15T12:00:03.780Z [FATAL] Engine crash: Vulkan device lost (-4)",
+      "2026-05-15T12:00:04.000Z [INFO ] Engine: Writing crash summary",
+    ].join("\n");
+
+    const extracted = extractRecentErrorAndWarnLines(bringEngineLog);
+    expect(extracted).toEqual([
+      "2026-05-15T12:00:01.120Z [WARN ] LidarSerial: Checksum mismatch on packet #42, retrying",
+      "2026-05-15T12:00:02.450Z [ERROR] AssetLoader: Missing texture <coral.bpack>",
+      "2026-05-15T12:00:03.780Z [FATAL] Engine crash: Vulkan device lost (-4)",
+    ]);
+
+    const res = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Bring Engine padded log levels",
+          description:
+            "Verifying Bring Engine 5-char padded [WARN ], [ERROR], and [FATAL] lines are surfaced inline.",
+          gameId: "target-pop",
+          gameVersion: "0.2.0",
+          hubVersion: "0.6.0",
+          logText: bringEngineLog,
+        },
+        { ip: "203.0.113.15" },
+      ),
+      env,
+      { fetchFn, now: () => Date.UTC(2026, 4, 15, 13, 15, 0) },
+    );
+
+    expect(res.status).toBe(201);
+    expect(calls).toHaveLength(1);
+
+    const call = calls[0]!;
+    // Inline plain-text body includes [WARN ], [ERROR], and [FATAL], and excludes [INFO ].
+    expect(call.body.text).toContain(
+      "[WARN ] LidarSerial: Checksum mismatch on packet #42, retrying",
+    );
+    expect(call.body.text).toContain(
+      "[ERROR] AssetLoader: Missing texture <coral.bpack>",
+    );
+    expect(call.body.text).toContain(
+      "[FATAL] Engine crash: Vulkan device lost (-4)",
+    );
+    expect(call.body.text).not.toContain("[INFO ] Engine: Boot sequence started");
+    expect(call.body.text).not.toContain("[INFO ] Engine: Writing crash summary");
+
+    // Inline HTML body includes escaped [WARN ], [ERROR], and [FATAL], and excludes [INFO ].
+    expect(call.body.html).toContain(
+      "[WARN ] LidarSerial: Checksum mismatch on packet #42, retrying",
+    );
+    expect(call.body.html).toContain(
+      "[ERROR] AssetLoader: Missing texture &lt;coral.bpack&gt;",
+    );
+    expect(call.body.html).toContain(
+      "[FATAL] Engine crash: Vulkan device lost (-4)",
+    );
+    expect(call.body.html).not.toContain("[INFO ] Engine: Boot sequence started");
+    expect(call.body.html).not.toContain("[INFO ] Engine: Writing crash summary");
+
+    // Full log attachment still preserves verbatim [INFO ] lines alongside warnings/errors/fatals.
+    expect(call.body.attachments).toHaveLength(1);
+    expect(
+      Buffer.from(call.body.attachments![0]!.content, "base64").toString(
+        "utf8",
+      ),
+    ).toBe(bringEngineLog);
   });
 });
 

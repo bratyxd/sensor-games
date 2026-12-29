@@ -161,7 +161,7 @@ async function handleFeedbackPost(
   }
 
   const nowMs = deps.now ? deps.now() : Date.now();
-  const clientIp = extractClientIp(request);
+  const clientIp = extractClientIp(request, env);
   const ipHash = await hashClientIp(clientIp, env.IP_HASH_SALT);
   const rateLimitConfig = parseRateLimitConfig(env);
 

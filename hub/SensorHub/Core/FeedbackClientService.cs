@@ -64,6 +64,7 @@ public sealed class FeedbackClientService : IDisposable
     public const int SessionLogHeadBytes = 32 * 1024;
     public const int SessionLogTailBytes = 460 * 1024;
     public const int MaxPayloadUtf8Bytes = 768 * 1024;
+    public const int MaxResponseBodyBytes = 64 * 1024;
     public const int DefaultLogTailLines = 40;
 
     private readonly HttpClient _http;
@@ -439,14 +440,45 @@ public sealed class FeedbackClientService : IDisposable
                 FileAccess.Read,
                 FileShare.ReadWrite | FileShare.Delete);
 
+            long fileLength = fs.Length;
+            if (fileLength <= 0)
+            {
+                return string.Empty;
+            }
+
             // Read at most the last 32 KB so huge logs never stall the UI
-            const long MaxTailBytes = 32 * 1024;
-            if (fs.Length > MaxTailBytes)
+            const int MaxTailBytes = 32 * 1024;
+            bool soughtPastStart = fileLength > MaxTailBytes;
+            int bytesToRead = soughtPastStart ? MaxTailBytes : (int)fileLength;
+            if (soughtPastStart)
             {
                 fs.Seek(-MaxTailBytes, SeekOrigin.End);
             }
 
-            using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            byte[] buf = ReadBytesUpTo(fs, bytesToRead, out int totalRead);
+            if (totalRead <= 0)
+            {
+                return string.Empty;
+            }
+
+            int startOffset;
+            if (soughtPastStart)
+            {
+                // Discard partial leading line and align strictly to a valid UTF-8 boundary
+                startOffset = AlignTailStartByteOffset(buf, totalRead);
+            }
+            else
+            {
+                startOffset = totalRead >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF ? 3 : 0;
+            }
+
+            if (startOffset >= totalRead)
+            {
+                return string.Empty;
+            }
+
+            string decoded = Encoding.UTF8.GetString(buf, startOffset, totalRead - startOffset);
+            using var sr = new StringReader(decoded);
             var ring = new Queue<string>(maxLines + 1);
             string? line;
             while ((line = sr.ReadLine()) != null)
@@ -459,7 +491,7 @@ public sealed class FeedbackClientService : IDisposable
                 ring.Enqueue(line);
             }
 
-            return string.Join('\n', ring);
+            return RedactUserHomePaths(string.Join('\n', ring));
         }
         catch
         {
@@ -473,6 +505,16 @@ public sealed class FeedbackClientService : IDisposable
         string? appId = null,
         CancellationToken ct = default)
     {
+        if (_disposed)
+        {
+            return new FeedbackSubmitResult
+            {
+                Ok = false,
+                HttpStatusCode = 0,
+                UserMessage = "Feedback client was closed before submission completed. Please retry.",
+            };
+        }
+
         if (string.IsNullOrWhiteSpace(endpointBaseUrl))
         {
             return new FeedbackSubmitResult
@@ -522,9 +564,11 @@ public sealed class FeedbackClientService : IDisposable
                 httpReq.Headers.TryAddWithoutValidation("X-App-Id", appId.Trim());
             }
 
-            using HttpResponseMessage response = await _http.SendAsync(httpReq, ct).ConfigureAwait(false);
+            using HttpResponseMessage response = await _http
+                .SendAsync(httpReq, HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
             int statusCode = (int)response.StatusCode;
-            byte[] respBytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            byte[] respBytes = await ReadResponseBytesBoundedAsync(response.Content, MaxResponseBodyBytes, ct).ConfigureAwait(false);
 
             ParseResponseBody(respBytes, out bool okFlag, out long feedbackId, out string serverErr, out string[] details);
 
@@ -625,6 +669,49 @@ public sealed class FeedbackClientService : IDisposable
                 UserMessage = $"Network error contacting feedback service: {ex.Message}",
             };
         }
+        catch (IOException ex)
+        {
+            return new FeedbackSubmitResult
+            {
+                Ok = false,
+                HttpStatusCode = 0,
+                UserMessage = $"Network I/O error contacting feedback service: {ex.Message}",
+            };
+        }
+        catch (ObjectDisposedException)
+        {
+            return new FeedbackSubmitResult
+            {
+                Ok = false,
+                HttpStatusCode = 0,
+                UserMessage = "Feedback client was closed before submission completed. Please retry.",
+            };
+        }
+    }
+
+    private static async Task<byte[]> ReadResponseBytesBoundedAsync(
+        HttpContent content,
+        int maxBytes,
+        CancellationToken ct)
+    {
+        using Stream stream = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var ms = new MemoryStream(Math.Min(maxBytes, 4096));
+        byte[] buf = new byte[4096];
+        int remaining = maxBytes;
+        while (remaining > 0)
+        {
+            int toRead = Math.Min(buf.Length, remaining);
+            int n = await stream.ReadAsync(buf.AsMemory(0, toRead), ct).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            ms.Write(buf, 0, n);
+            remaining -= n;
+        }
+
+        return ms.ToArray();
     }
 
     public static byte[] SerializePayloadBounded(FeedbackSubmissionRequest request)
@@ -804,7 +891,15 @@ public sealed class FeedbackClientService : IDisposable
                 else if (reader.ValueTextEquals("error"u8))
                 {
                     reader.Read();
-                    error = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                    if (reader.TokenType == JsonTokenType.String)
+                    {
+                        error = (reader.GetString() ?? string.Empty).Trim();
+                    }
+                    else
+                    {
+                        reader.Skip();
+                        error = string.Empty;
+                    }
                 }
                 else if (reader.ValueTextEquals("details"u8))
                 {
@@ -871,12 +966,19 @@ public sealed class FeedbackClientService : IDisposable
         return 0;
     }
 
-    private static string RedactUserHomePaths(string text)
+    internal static string RedactUserHomePaths(string text)
     {
         string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         if (!string.IsNullOrWhiteSpace(userProfile))
         {
+            string escapedBackslashProfile = userProfile.Replace("\\", "\\\\");
+            if (!string.Equals(escapedBackslashProfile, userProfile, StringComparison.Ordinal))
+            {
+                text = text.Replace(escapedBackslashProfile, "<USER_HOME>", StringComparison.OrdinalIgnoreCase);
+            }
+
             text = text.Replace(userProfile, "<USER_HOME>", StringComparison.OrdinalIgnoreCase);
+
             string forwardSlashProfile = userProfile.Replace('\\', '/');
             if (!string.Equals(forwardSlashProfile, userProfile, StringComparison.Ordinal))
             {

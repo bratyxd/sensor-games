@@ -219,16 +219,14 @@ public static class HubSettingsStorage
         try
         {
             var result = HubSettings.CreateDefault();
-            bool sawObject = false;
             var reader = new Utf8JsonReader(utf8Json, isFinalBlock: true, state: default);
-            while (reader.Read())
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
             {
-                if (reader.TokenType == JsonTokenType.StartObject)
-                {
-                    sawObject = true;
-                    continue;
-                }
+                return false;
+            }
 
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            {
                 if (reader.TokenType != JsonTokenType.PropertyName)
                 {
                     continue;
@@ -345,34 +343,23 @@ public static class HubSettingsStorage
                 else if (reader.ValueTextEquals("catalogUrl"u8))
                 {
                     reader.Read();
-                    result.CatalogUrl = reader.TokenType == JsonTokenType.String
-                        ? (reader.GetString() ?? HubVersion.DefaultCatalogUrl)
-                        : HubVersion.DefaultCatalogUrl;
+                    result.CatalogUrl = ReadStringOrSkip(ref reader, HubVersion.DefaultCatalogUrl);
                 }
                 else if (reader.ValueTextEquals("feedbackEndpointUrl"u8))
                 {
                     reader.Read();
-                    result.FeedbackEndpointUrl = reader.TokenType == JsonTokenType.String
-                        ? (reader.GetString() ?? string.Empty)
-                        : string.Empty;
+                    result.FeedbackEndpointUrl = ReadStringOrSkip(ref reader, string.Empty);
                 }
                 else if (reader.ValueTextEquals("feedbackAppId"u8))
                 {
                     reader.Read();
-                    result.FeedbackAppId = reader.TokenType == JsonTokenType.String
-                        ? (reader.GetString() ?? string.Empty)
-                        : string.Empty;
+                    result.FeedbackAppId = ReadStringOrSkip(ref reader, string.Empty);
                 }
                 else
                 {
                     reader.Read();
                     reader.Skip();
                 }
-            }
-
-            if (!sawObject)
-            {
-                return false;
             }
 
             result.Normalize();
@@ -383,6 +370,17 @@ public static class HubSettingsStorage
         {
             return false;
         }
+    }
+
+    private static string ReadStringOrSkip(ref Utf8JsonReader reader, string fallback)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            return reader.GetString() ?? fallback;
+        }
+
+        reader.Skip();
+        return fallback;
     }
 
     public static bool SaveAtomic(string dataDir, HubSettings settings)

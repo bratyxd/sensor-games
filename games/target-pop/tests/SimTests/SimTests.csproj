@@ -14,9 +14,10 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
   </ItemGroup>
 
-  <!-- Compiles ONLY tests/SimTests/*.cs + src/Simulation/**/*.cs (ZERO View, ZERO SDL/GPU!) -->
+  <!-- Compiles ONLY tests/SimTests/*.cs + src/Simulation/**/*.cs + pure JSON ConfigLoader (ZERO SDL/GPU!) -->
   <ItemGroup>
     <ProjectReference Include="..\..\..\..\sdk\SensorGame.Sdk\SensorGame.Sdk.csproj" />
     <Compile Include="..\..\src\Simulation\**\*.cs" LinkBase="Simulation" />
+    <Compile Include="..\..\src\View\TargetPopConfigLoader.cs" Link="Config\TargetPopConfigLoader.cs" />
   </ItemGroup>
 </Project>

@@ -27,6 +27,10 @@ public sealed unsafe class CommonOverlayController
     public const uint OverlayLayerMask = RenderConfig.DefaultHubOverlayLayerMask;
     public const int OverlayDepthOrder = RenderConfig.DefaultHubOverlayDepthOrder;
     private const int CrosshairCount = 9;
+    private const float CornerMenuBtnWidth = 104f;
+    private const float CornerMenuBtnHeight = 36f;
+    private static readonly Vec2 s_cornerMenuOffsetLauncher = new(-38f, -43f);
+    private static readonly Vec2 s_cornerMenuOffsetInGame = new(-20f, -18f);
 
     private static readonly float[] s_crosshairCoords = { 0.20f, 0.50f, 0.80f };
 
@@ -48,6 +52,9 @@ public sealed unsafe class CommonOverlayController
     private UiContext _ui;
     private CameraHandle _camera;
     private bool _initialized;
+    private bool _hasCornerMenuRect;
+    private Vec4 _cornerMenuRectUi;
+    private HubScreenMode _cornerMenuRectMode;
 
     // Pre-allocated debug overlay sprites (drawn on OverlayLayerMask below UI widgets)
     private readonly EntityId[] _crosshairEntities = new EntityId[CrosshairCount];
@@ -95,6 +102,7 @@ public sealed unsafe class CommonOverlayController
                 OwnerScene = HubAssets.HubDebugSceneId,
                 Texture = assets.CrosshairTexture,
                 Size = new Vec2(46f, 46f),
+                Pivot = new Vec2(0.5f, 0.5f),
                 UvRect = new Vec4(0f, 0f, 1f, 1f),
                 Color = new ColorF(0.25f, 0.92f, 1.0f, 0.78f),
                 LayerMask = OverlayLayerMask,
@@ -117,6 +125,7 @@ public sealed unsafe class CommonOverlayController
                 OwnerScene = HubAssets.HubDebugSceneId,
                 Texture = assets.RingTexture,
                 Size = new Vec2(64f, 64f),
+                Pivot = new Vec2(0.5f, 0.5f),
                 UvRect = new Vec4(0f, 0f, 1f, 1f),
                 Color = new ColorF(0.25f, 0.92f, 1.0f, 0.90f),
                 LayerMask = OverlayLayerMask,
@@ -139,6 +148,7 @@ public sealed unsafe class CommonOverlayController
                 OwnerScene = HubAssets.HubDebugSceneId,
                 Texture = assets.DotTexture,
                 Size = new Vec2(8f, 8f),
+                Pivot = new Vec2(0.5f, 0.5f),
                 UvRect = new Vec4(0f, 0f, 1f, 1f),
                 Color = new ColorF(0.32f, 1.0f, 0.68f, 0.85f),
                 LayerMask = OverlayLayerMask,
@@ -184,6 +194,7 @@ public sealed unsafe class CommonOverlayController
         if (suppressChrome)
         {
             hub.WantsOsTextInput = false;
+            _hasCornerMenuRect = false;
             UiSystem.ClearWorldPool(ref _ui, ref world);
             return;
         }
@@ -191,6 +202,7 @@ public sealed unsafe class CommonOverlayController
         UiSystem.BeginFrame(ref _ui, in uiInput, uiW, uiH, deltaTime, windowWidth, windowHeight);
 
         RefreshProgressSnapshot refreshSnap = hub.RefreshService.GetSnapshot();
+        bool drewCornerMenu = false;
         if (refreshSnap.HasModalVisible)
         {
             DrawRefreshModal(ref world, hub, in assets, refreshSnap, uiW, uiH);
@@ -206,11 +218,70 @@ public sealed unsafe class CommonOverlayController
         else
         {
             DrawCornerMenuButton(ref world, hub, in assets);
+            drewCornerMenu = true;
         }
 
         UiSystem.EndFrameAndLayout(ref _ui, in uiInput);
+        if (drewCornerMenu && UiSystem.TryGetNodeRect(in _ui, StringId.Hash("btn_corner_menu"), out Vec4 cornerRect))
+        {
+            _cornerMenuRectUi = cornerRect;
+            _cornerMenuRectMode = hub.ScreenMode;
+            _hasCornerMenuRect = true;
+        }
+        else if (!drewCornerMenu)
+        {
+            _hasCornerMenuRect = false;
+        }
+
         hub.WantsOsTextInput = _ui.WantsOsTextInput != 0;
         UiSystem.SyncToWorld(ref _ui, ref world, HubAssets.HubOverlaySceneId);
+    }
+
+    /// <summary>
+    /// Pre-hit-tests whether a backing-pixel pointer position (<paramref name="px"/>, <paramref name="py"/>)
+    /// lies inside the corner <c>Menu (ESC)</c> button so gameplay mouse-test clicks on the button never
+    /// bleed into the active game plugin as a wall miss.
+    /// </summary>
+    public bool IsPointInCornerMenuButton(
+        float px,
+        float py,
+        float viewportW,
+        float viewportH,
+        HubScreenMode screenMode = HubScreenMode.InGame)
+    {
+        if (!float.IsFinite(px) || !float.IsFinite(py))
+        {
+            return false;
+        }
+
+        UiSystem.ComputeScaledViewport(
+            1280f, 720f, viewportW, viewportH, UiScaleMode.Expand, 0.5f,
+            out float uiW, out float uiH);
+
+        float safeWinW = float.IsFinite(viewportW) && viewportW > 1f ? viewportW : uiW;
+        float safeWinH = float.IsFinite(viewportH) && viewportH > 1f ? viewportH : uiH;
+        float visibleW = uiH * (safeWinW / safeWinH);
+        float xOrigin = (uiW - visibleW) * 0.5f;
+        float uiX = xOrigin + (px / safeWinW) * visibleW;
+        float uiY = uiH - (py / safeWinH) * uiH;
+
+        Vec4 rect;
+        if (_hasCornerMenuRect && _cornerMenuRectMode == screenMode)
+        {
+            rect = _cornerMenuRectUi;
+        }
+        else
+        {
+            Vec2 offset = screenMode == HubScreenMode.Launcher ? s_cornerMenuOffsetLauncher : s_cornerMenuOffsetInGame;
+            rect = new Vec4(
+                uiW - CornerMenuBtnWidth + offset.X,
+                uiH - CornerMenuBtnHeight + offset.Y,
+                CornerMenuBtnWidth,
+                CornerMenuBtnHeight);
+        }
+
+        return uiX >= rect.X && uiX <= rect.X + rect.Z &&
+               uiY >= rect.Y && uiY <= rect.Y + rect.W;
     }
 
     private void DrawRefreshModal(
@@ -390,19 +461,20 @@ public sealed unsafe class CommonOverlayController
         UiStyle corner = UiStyle.DefaultButton(assets.MainFont);
         corner.Anchor = UiAnchor.TopRight;
         corner.AnchorOffset = hub.ScreenMode == HubScreenMode.Launcher
-            ? new Vec2(-38f, -43f)
-            : new Vec2(-20f, -18f);
-        corner.Width = UiSize.Fixed(104f);
-        corner.Height = UiSize.Fixed(36f);
+            ? s_cornerMenuOffsetLauncher
+            : s_cornerMenuOffsetInGame;
+        corner.Width = UiSize.Fixed(CornerMenuBtnWidth);
+        corner.Height = UiSize.Fixed(CornerMenuBtnHeight);
         corner.FontScale = 0.34f;
-        corner.BackgroundColor = new ColorF(0.08f, 0.12f, 0.22f, 0.68f);
-        corner.HoverColor = new ColorF(0.16f, 0.26f, 0.44f, 0.92f);
-        corner.PressedColor = new ColorF(0.10f, 0.16f, 0.28f, 0.96f);
+        corner.BackgroundColor = new ColorF(0.14f, 0.20f, 0.34f, 0.90f);
+        corner.HoverColor = new ColorF(0.20f, 0.30f, 0.50f, 0.96f);
+        corner.PressedColor = new ColorF(0.10f, 0.16f, 0.28f, 0.98f);
         ApplyRoundedShader(ref corner, in assets, 8f);
 
         if (UiSystem.Button(ref _ui, StringId.Hash("btn_corner_menu"), "Menu (ESC)", in corner, in world.Assets))
         {
             hub.OverlayOpen = true;
+            hub.ClearPendingGameplayHits();
         }
     }
 

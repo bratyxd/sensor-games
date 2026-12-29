@@ -4,7 +4,7 @@ namespace SensorHub.Core;
 
 public static class HubVersion
 {
-    public const string Current = "0.1.0";
+    public const string Current = "0.2.0";
     public const string AppName = "SensorHub";
     public const string DefaultCatalogUrl = "https://bratyxd.github.io/sensor-games/manifest.json";
     public const string FeedbackEndpointEnvVar = "SENSOR_HUB_FEEDBACK_URL";

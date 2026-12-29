@@ -152,14 +152,16 @@ public sealed unsafe class TargetPopPlugin : ISensorGamePlugin
 
     public void Shutdown(in SensorGameHostContext host)
     {
-        if (!_initialized)
-        {
-            return;
-        }
-
         if (_view != null)
         {
             TargetPopViewSystems.UnloadGameAudioAndShaders(ref *_view, in host);
+        }
+
+        if (!_initialized)
+        {
+            _view = null;
+            _sim = null;
+            return;
         }
 
         if (host.Scenes != null && host.World != null && host.EngineAllocators != null && host.Bundles != null)

@@ -288,7 +288,48 @@ public static unsafe class RplidarProtocol
                 if (angleDeg >= 360.5f)
                 {
                     parser.ResyncCount++;
-                    parser.Pos = 0;
+                    int newPos = 0;
+
+                    // Shift and re-scan Buf[1..4] for the earliest valid sync prefix so misaligned
+                    // packets do not drop 5 bytes and lock into a mod-5 phase error.
+                    for (int start = 1; start < 5; start++)
+                    {
+                        byte c0 = parser.Buf[start];
+                        if ((((c0 >> 1) ^ c0) & 0x01) != 1)
+                        {
+                            continue;
+                        }
+
+                        int rem = 5 - start;
+                        if (rem >= 2)
+                        {
+                            byte c1 = parser.Buf[start + 1];
+                            if ((c1 & 0x01) != 1)
+                            {
+                                continue;
+                            }
+
+                            if (rem >= 3)
+                            {
+                                byte c2 = parser.Buf[start + 2];
+                                ushort candAngleQ6 = (ushort)((c1 >> 1) | (c2 << 7));
+                                if (candAngleQ6 * (1f / 64f) >= 360.5f)
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        for (int k = 0; k < rem; k++)
+                        {
+                            parser.Buf[k] = parser.Buf[start + k];
+                        }
+
+                        newPos = rem;
+                        break;
+                    }
+
+                    parser.Pos = newPos;
                     continue;
                 }
 

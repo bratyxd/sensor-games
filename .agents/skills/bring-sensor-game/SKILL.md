@@ -130,7 +130,9 @@ for interactive-wall sensor games:**
    common overlay on `DepthOrder = 110, LayerMask = 1u << 29` (ESC menu, Settings, Display
    Picker, WallPulse Calibration, Send Feedback, Back to Hub). Games MUST pause/ignore wall
    hits when `RuntimeFlags.IsOverlayOpen` (`OverlayOpen != 0`) is true, honor
-   `IsSoundEnabled`/`MasterVolume` (plus `IsKindergartenMode`/`IsReducedMotion`), never render
+   `IsSoundEnabled` (plus `IsKindergartenMode`/`IsReducedMotion` — do NOT multiply
+   `PlayOneShot` volume by `MasterVolume`, since `SensorHub` already applies
+   `AudioSystem.SetMasterVolume`/`SetMasterMuted` on the shared master bus), never render
    on layers `1u << 29` or `1u << 30`, and **never** duplicate cursor, display, calibration,
    or Feedback UI inside the game.
 6. **Mandatory Debug & "Bug It Later" Hooks:** Every game MUST ship pure deterministic
@@ -297,8 +299,8 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
      - Inspect screenshot pairs two frames apart across a ball hit and a round/target
        destruction event: crisp immediate impact feedback at `(canvasX, canvasY)`, smooth
        restrained motion (`OutCubic`/`InOutSine`), static `TextAnimFlags.None` text, strong
-       classroom-projector contrast, no HUD overlap with the Hub overlay corner or
-       `ProfilerOverlay` (`TopRight`, `480 x 236`).
+       classroom-projector contrast, no HUD overlap with the Hub `Menu (ESC)` button
+       (`TopRight`) or `ProfilerOverlay` (`TopLeft`, `480 x 236`).
      - Confirm `WriteDiagnostics` output includes game id/version, seed, tick, mode/phase,
        score, entity counts, and recent hits with zero PII, and confirm clean `LogSystem`
        lifecycle/error logging (which `SensorHub` attaches alongside `WriteDiagnostics()` as
@@ -398,7 +400,8 @@ in order:
    **CountdownTick**, **RoundEnd/Win**) to smooth, immediate, event-proportional feedback
    across fitting channels (impact-point ripple/flash, `OutCubic`/`InOutSine` recoil/scale
    tween, modest `8–16` particles, infrequent light trauma `0.15f–0.25f` only on major
-   impacts, `AudioSystem` pitch-varied SFX respecting `SoundEnabled`/`MasterVolume`, static
+   impacts, `AudioSystem` pitch-varied SFX respecting `IsSoundEnabled` (passing clean base
+   SFX gain; `SensorHub` already applies `MasterVolume` on the master bus), static
    `TextAnimFlags.None` floating score popups) + its `assets/tuning.json` row.
 7. **Features, in build order.** One concrete line per feature (naming SoA fields, systems,
    tuning keys, `SimTests` check, and `SensorHub --playtest-game` metric/screenshot check).
@@ -469,7 +472,7 @@ and field names before writing code.
 | `SensorGameManifest GetMetadata()` | Cold (load) | Returns manifest matching `game.json` (`id`, `name`, `version`, `entryType`, `minHubVersion`, etc.). |
 | `bool Initialize(in SensorGameHostContext host, string gameRootDir)` | Main Thread (quiescent barrier) | Allocates simulation/view tables via `host.Allocators` (`GameAllocators*`), loads `assets/tuning.json` (`Utf8JsonReader`), registers bundles (`bundles/main.bpack` etc. on `host.Bundles`) & scenes (`host.Scenes`), loads authored `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json`, loads game `AudioSystem` clips (caching every `AudioClipHandle` for `Shutdown`), logs init via `host.LogInfo(...)`. |
 | `void StepFixed(in SensorGameFrameInput input, float dt)` | Logic Thread (0 GC) | Pure deterministic `Fix32` simulation tick (`1/60s`). If `input.RuntimeFlags.IsOverlayOpen` is true, pause timers/spawns and ignore wall hits! Otherwise iterate **EVERY** `WallHitInput` in `input.Hits` (NEVER `break` after the first hit; **ZERO** keyboard/gamepad/hover/drag player gameplay inputs), honor `input.RuntimeFlags.IsKindergartenMode`, update rules, append `SimEvent`s (including miss-impact events for immediate wall gratification), and record recent hits in a fixed ring buffer for `WriteDiagnostics`. |
-| `void ViewSync(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Reads `GameSimState`, drains `SimEvent`s, drives handle-safe sprites/rigs/meshes/particles/tweens/SDF text in `host.World`, triggers `AudioSystem` SFX (only when `host.RuntimeFlags.IsSoundEnabled` is true, scaled by `host.RuntimeFlags.MasterVolume`), updates `SceneSystem.ViewSyncActiveScenes`. NEVER calls SDL3/GPU APIs. |
+| `void ViewSync(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Reads `GameSimState`, drains `SimEvent`s, drives handle-safe sprites/rigs/meshes/particles/tweens/SDF text in `host.World`, triggers `AudioSystem` SFX (checking `host.RuntimeFlags.IsSoundEnabled` as a fast skip and passing clean base SFX gain — do NOT multiply by `host.RuntimeFlags.MasterVolume`, since `SensorHub` already applies `AudioSystem.SetMasterVolume`/`SetMasterMuted` on the shared master bus), updates `SceneSystem.ViewSyncActiveScenes`. NEVER calls SDL3/GPU APIs. |
 | `void ExtractRender(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Pre-extraction hook executed after `ViewSync` and before Hub extracts the shared `RenderPacket`. Update `*host.ActiveLighting`, `*host.ActivePostFx`, `*host.ActiveClearColor`, or final render transforms on the game's cameras (`DepthOrder <= 100`, never `1u << 29` or `1u << 30`). |
 | `bool TryGetMetric(ReadOnlySpan<char> field, out double value)` | Any (0 GC, 0 reflection) | Exposes `sim:tick`, `sim:score`, `sim:mode`, `sim:phase`, `sim:time_remaining`, `sim:hits_total`, `sim:hits`, `sim:misses`, `sim:active_targets`, and game-specific metrics (support both `sim:<name>` and `<name>`) for `SimTests` and `playtest/round.json`. |
 | `int WriteDiagnostics(Span<char> destination)` | Cold / Feedback (0 GC) | Writes structured non-PII diagnostic text via `DiagnosticsWriter` / `DiagnosticsFormatter` (`SensorGame.Sdk.Debug`) or `Span<char>.TryWrite`: game `id`/`version`, RNG `seed`, `tick`, `mode`/`phase`, `score`, active entity counts, and last N `WallHitInput`s `(u, v, source, tick)`. When a user submits **Send Feedback**, `SensorHub` attaches this `WriteDiagnostics()` snapshot **plus the full current-session `engine.log` (up to 512 KB)** as a downloadable file attachment on feedback emails! |
@@ -659,15 +662,15 @@ strictly partitioned:
 |---|---|---|---|---|
 | Game 3D / World | `0` | `1u << 0` (or `0..28`) | `Color \| Depth` | Optional 3D perspective or 2D world ortho |
 | Game 2D / HUD | `100` | `1u << 31` | `None` | Fixed `OrthoHeight = 720f`, `uiW = 720f * aspect` |
-| **`SensorHub` Common Overlay** | **`110`** | **`1u << 29`** | `None` | **RESERVED FOR HUB** (ESC menu, Settings, Calibration, Feedback, Back to Hub) |
-| **`ProfilerOverlay`** | **`1000`** | **`1u << 30`** | `None` | **RESERVED FOR ENGINE** (`F1` toggle, `TopRight` `480 x 236`) |
+| **`SensorHub` Common Overlay** | **`110`** | **`1u << 29`** | `None` | **RESERVED FOR HUB** (`TopRight` `Menu (ESC)` button, Settings, Calibration, Feedback, Back to Hub) |
+| **`ProfilerOverlay`** | **`1000`** | **`1u << 30`** | `None` | **RESERVED FOR ENGINE** (`F1` toggle, `TopLeft` `480 x 236`) |
 
 - NEVER render game sprites, meshes, particles, or SDF text on `LayerMask = 1u << 29` or
   `1u << 30`, and NEVER create a game camera with `DepthOrder >= 110`.
-- Keep interactive game HUD widgets clear of the `TopRight` `ProfilerOverlay` zone (`480 x
-  236`) and the Hub's persistent corner menu button zone (check `hub/` or template safe-area
-  margins — keep `TopLeft` `140 x 64` and `TopRight` `140 x 64` free of clickable game
-  targets).
+- Keep interactive game HUD widgets clear of the `TopLeft` `ProfilerOverlay` zone (`480 x
+  236`) and the Hub's persistent `TopRight` `Menu (ESC)` button zone (check `hub/` or
+  template safe-area margins — keep `TopLeft` `140 x 64` and `TopRight` `140 x 64` free of
+  clickable game targets).
 
 ### 2. Respecting `host.RuntimeFlags` / `input.RuntimeFlags`
 
@@ -675,9 +678,13 @@ strictly partitioned:
   Calibration, or Send Feedback is visible), **freeze gameplay simulation** (do NOT advance
   round timers, physics, AI, or spawn waves, and ignore all `WallHitInput`s). Continue
   rendering the frozen scene cleanly underneath the Hub's `DepthOrder 110` modal.
-- **`IsSoundEnabled` & `MasterVolume`:** Honor `host.RuntimeFlags.IsSoundEnabled` and
-  `host.RuntimeFlags.MasterVolume` on every audio playback call (and mute/duck active game
-  loops when `IsSoundEnabled` flips to false).
+- **`IsSoundEnabled` & `MasterVolume`:** `SensorHub` already applies
+  `AudioSystem.SetMasterVolume` and `AudioSystem.SetMasterMuted` on the shared master bus.
+  Check `host.RuntimeFlags.IsSoundEnabled` as a fast skip before triggering SFX (and
+  pause/skip active game loops when `IsSoundEnabled` flips to false if desired), passing
+  clean base SFX gain (`0.50f–0.95f`) to `PlayOneShot` — **do NOT multiply `PlayOneShot`
+  `volume` by `host.RuntimeFlags.MasterVolume`** (multiplying again causes quadratic
+  `MasterVolume^2` attenuation!).
 - **`IsKindergartenMode` & `IsReducedMotion`:** Honor `input.RuntimeFlags.IsKindergartenMode`
   (automatically engage lower-75% spawns + generous hitbox scaling alongside any in-game
   toggle) and `IsReducedMotion` (suppress camera trauma and strong flashes).
@@ -951,8 +958,10 @@ projected classroom wall:
     brief trauma on major explosions/hazards ONLY — never on routine ball hits, because
     shaking a 3m projected wall constantly disorients kids aiming their next throw!).
   - *Audio:* Built-in `AudioSystem` (`PlayOneShot` with subtle pitch variation on
-    `AudioBus.Sfx`/`AudioBus.Ui`, `PlayLoop` on `AudioBus.Music`), strictly obeying
-    `host.RuntimeFlags.IsSoundEnabled` and `host.RuntimeFlags.MasterVolume`, with all handles
+    `AudioBus.Sfx`/`AudioBus.Ui`, `PlayLoop` on `AudioBus.Music`), checking
+    `host.RuntimeFlags.IsSoundEnabled` as a fast skip and passing clean base SFX gain (do NOT
+    multiply `volume` by `host.RuntimeFlags.MasterVolume`, since `SensorHub` already applies
+    `AudioSystem.SetMasterVolume`/`SetMasterMuted` on the shared master bus), with all handles
     explicitly released in `Shutdown`.
 - **Static text by default (binding rule):** Keep scores, timers, prompts, buttons, and
   floating score popups **static (`TextAnimFlags.None`)** — NO `Wave`, `Rainbow`, `Bounce`,
@@ -1154,7 +1163,7 @@ The single git repository is `D:\personal\games\sensor-games`. NEVER run `git in
 | Tiny targets, hover states, drag gestures, double-taps, hold-to-charge, or keyboard/gamepad controls for players | Design for children throwing 8–10 cm sponge balls (`~0.2–0.5 s` flight time): big bold hitboxes `>= 18–26 cm` physical diameter, discrete `WallHitInput (u, v)` impacts ONLY across every menu & mechanic, visual-first zero reading walls, zero cursor reliance |
 | Shoehorning twin-stick shooters, d-pad platformers, or drag-and-drop mouse puzzles onto the wall | Build ball-throw-native mechanics only (popping, splashing, feeding, defending, sorting, painting, catching, knocking, rhythm-impact, bowling, piñata, breakout, whack-a-mole, monster-feed, color-splash) |
 | Relying on `UiSystem` directly to receive `WallHitInput` clicks | `UiSystem.BeginFrame` reads Mouse/Keyboard/Gamepad only; hit-test `WallHitInput (u, v)` directly in `Simulation/` against huge, generously spaced button rects |
-| Placing interactive buttons or mandatory targets in the top 20% of the wall, behind Hub/`ProfilerOverlay` corners, or hiding rules in text tutorials | Keep required buttons & primary targets inside child-height reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), leave `TopLeft` Hub button & `TopRight` `ProfilerOverlay` (`480 x 236`) clear, and communicate rules visually with zero reading walls |
+| Placing interactive buttons or mandatory targets in the top 20% of the wall, behind Hub/`ProfilerOverlay` corners, or hiding rules in text tutorials | Keep required buttons & primary targets inside child-height reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), leave `TopRight` Hub `Menu (ESC)` button & `TopLeft` `ProfilerOverlay` (`480 x 236`) clear, and communicate rules visually with zero reading walls |
 | Rendering game UI/sprites on `LayerMask = 1u << 29` or `1u << 30`, or `DepthOrder >= 110` | Keep Game 2D/HUD strictly on `DepthOrder = 100, LayerMask = 1u << 31`; `110 / 1u<<29` is reserved for `SensorHub` overlay and `1000 / 1u<<30` for `ProfilerOverlay` |
 | Advancing round timers or scoring hits while `input.RuntimeFlags.IsOverlayOpen` is true | Freeze simulation stepping and ignore `input.Hits` whenever `input.RuntimeFlags.IsOverlayOpen` is true (and check `host.RuntimeFlags` in `ViewSync`/`ExtractRender`) |
 | Duplicating cursor toggle, display picker, LiDAR calibration, or Send Feedback UI inside a game | Never duplicate Hub features; rely on `SensorHub`'s permanent overlay and honor `host.RuntimeFlags` |

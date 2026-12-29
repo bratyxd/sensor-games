@@ -246,13 +246,14 @@ public static unsafe class TemplateViewSystems
             out float btnX,
             out float btnY);
 
+        Vec2 replayBtnSize = ComputeWallButtonSize(TemplateSimSystems.ReplayBtnHalfW, TemplateSimSystems.ReplayBtnHalfH, virtualW, maxW: 380f, maxH: 120f);
         v.ReplayBtnEntity = EntitySystem.Spawn(ref w.Entities, sc);
         TransformSystem.Add(ref w.Transforms, v.ReplayBtnEntity, new Vec3(btnX, btnY, 0f));
         SpriteData rbSp = hasPanelReg
-            ? RenderComponentSystem.SpriteFromRegion(v.ReplayBtnEntity, in panelReg, new Vec2(360f, 110f), sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
+            ? RenderComponentSystem.SpriteFromRegion(v.ReplayBtnEntity, in panelReg, replayBtnSize, sc, GameLayerMask, overlayOrder: 41, depthTest: 0)
             : hudSp;
         rbSp.Entity = v.ReplayBtnEntity;
-        rbSp.Size = new Vec2(360f, 110f);
+        rbSp.Size = replayBtnSize;
         rbSp.Color = new ColorF(0.16f, 0.84f, 0.66f, 0.96f);
         rbSp.OverlayOrder = 41;
         rbSp.Visible = 0;
@@ -315,7 +316,10 @@ public static unsafe class TemplateViewSystems
             {
                 WallCalibration.WallToCanvas(sim.TargetU.ToFloat(), sim.TargetV.ToFloat(), aspect, out float tx, out float ty);
                 float pulse = 1.0f + 0.04f * DetMath.Sin(v.PulseClock * 4.5f);
-                float diam = sim.TargetRadiusU.ToFloat() * 2f * virtualW * pulse;
+                // Scale circular target diameter from Min(virtualW, VirtualHeight * 1.5f) so visual rims stay strictly
+                // inside the 3:2 physical circular hitbox on 16:9, 3:2, and 4:3 displays alike.
+                float targetScaleW = MathF.Min(virtualW, VirtualHeight * 1.5f);
+                float diam = sim.TargetRadiusU.ToFloat() * 2f * targetScaleW * 0.92f * pulse;
                 TransformSystem.SetLocalPosition(ref w.Transforms, v.TargetEntity, new Vec3(tx, ty, 0f));
                 RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.TargetSprite, new Vec2(diam, diam));
             }
@@ -398,9 +402,11 @@ public static unsafe class TemplateViewSystems
                 aspect,
                 out float btnX,
                 out float btnY);
+            Vec2 replayBtnSize = ComputeWallButtonSize(TemplateSimSystems.ReplayBtnHalfW, TemplateSimSystems.ReplayBtnHalfH, virtualW, maxW: 380f, maxH: 120f);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayPanelEntity, new Vec3(virtualW * 0.5f, VirtualHeight * 0.5f, 0f));
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayTitleEntity, new Vec3(virtualW * 0.5f, VirtualHeight * 0.62f, 0f));
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayBtnEntity, new Vec3(btnX, btnY, 0f));
+            RenderComponentSystem.SetSpriteSize(ref w.RenderComponents, v.ReplayBtnSprite, replayBtnSize);
             TransformSystem.SetLocalPosition(ref w.Transforms, v.ReplayBtnLabelEntity, new Vec3(btnX, btnY, 0f));
         }
     }
@@ -436,8 +442,9 @@ public static unsafe class TemplateViewSystems
             v.LastConsumedEventSeq = writeSeq - TemplateSimState.EventRingCapacity;
         }
 
+        // SensorHub already applies AudioSystem.SetMasterVolume / SetMasterMuted on the shared master bus;
+        // pass clean base SFX gain (never multiply by MasterVolume again) and use IsSoundEnabled as a fast skip.
         bool soundOn = host.RuntimeFlags.IsSoundEnabled && host.Audio != null;
-        float volume = DetMath.Clamp01(host.RuntimeFlags.MasterVolume);
 
         while (v.LastConsumedEventSeq < writeSeq)
         {
@@ -448,19 +455,19 @@ public static unsafe class TemplateViewSystems
             if (ev.Kind == TemplateSimEventKind.TargetHit)
             {
                 SpawnRipple(ref v, ev.U, ev.V, isHit: true, sim.Tuning.RippleLifetimeSec);
-                if (soundOn && v.SfxHit.IsValid && volume > 0.001f)
+                if (soundOn && v.SfxHit.IsValid)
                 {
                     float pan = DetMath.Clamp(ev.U * 2f - 1f, -0.7f, 0.7f);
-                    AudioSystem.PlayOneShot(host.Audio, v.SfxHit, volume: 0.85f * volume, pitch: 1.0f, pan: pan, bus: AudioBus.Sfx);
+                    AudioSystem.PlayOneShot(host.Audio, v.SfxHit, volume: 0.85f, pitch: 1.0f, pan: pan, bus: AudioBus.Sfx);
                 }
             }
             else if (ev.Kind == TemplateSimEventKind.WallMiss)
             {
                 SpawnRipple(ref v, ev.U, ev.V, isHit: false, sim.Tuning.RippleLifetimeSec * 0.75f);
-                if (soundOn && v.SfxMiss.IsValid && volume > 0.001f)
+                if (soundOn && v.SfxMiss.IsValid)
                 {
                     float pan = DetMath.Clamp(ev.U * 2f - 1f, -0.7f, 0.7f);
-                    AudioSystem.PlayOneShot(host.Audio, v.SfxMiss, volume: 0.50f * volume, pitch: 1.0f, pan: pan, bus: AudioBus.Sfx);
+                    AudioSystem.PlayOneShot(host.Audio, v.SfxMiss, volume: 0.50f, pitch: 1.0f, pan: pan, bus: AudioBus.Sfx);
                 }
             }
         }
@@ -499,6 +506,15 @@ public static unsafe class TemplateViewSystems
         td.OutlineWidth = 0.12f;
         td.AnimFlags = TextAnimFlags.None; // Static crisp HUD text by default
         return td;
+    }
+
+    private static Vec2 ComputeWallButtonSize(Fix32 halfW, Fix32 halfH, float virtualW, float maxW, float maxH)
+    {
+        float hitW = halfW.ToFloat() * 2f * virtualW;
+        float hitH = halfH.ToFloat() * 2f * VirtualHeight;
+        float w = DetMath.Clamp(hitW * 0.92f, DetMath.Min(160f, hitW * 0.92f), maxW);
+        float h = DetMath.Clamp(hitH * 0.92f, DetMath.Min(64f, hitH * 0.92f), maxH);
+        return new Vec2(w, h);
     }
 
     private static float ComputeAspect(float width, float height) =>

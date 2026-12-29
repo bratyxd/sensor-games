@@ -147,7 +147,7 @@ public sealed class CatalogManifest
                 else if (reader.ValueTextEquals("generatedAt"u8))
                 {
                     reader.Read();
-                    generatedAt = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                    generatedAt = ReadStringOrSkip(ref reader, string.Empty, trim: true);
                 }
                 else if (reader.ValueTextEquals("hub"u8))
                 {
@@ -241,17 +241,17 @@ public sealed class CatalogManifest
             if (reader.ValueTextEquals("latestVersion"u8) || reader.ValueTextEquals("version"u8))
             {
                 reader.Read();
-                latestVersion = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                latestVersion = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("downloadUrl"u8))
             {
                 reader.Read();
-                downloadUrl = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                downloadUrl = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("releaseNotesUrl"u8))
             {
                 reader.Read();
-                releaseNotesUrl = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                releaseNotesUrl = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else
             {
@@ -292,27 +292,27 @@ public sealed class CatalogManifest
             if (reader.ValueTextEquals("id"u8))
             {
                 reader.Read();
-                id = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                id = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("name"u8))
             {
                 reader.Read();
-                name = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                name = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("version"u8))
             {
                 reader.Read();
-                version = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                version = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("description"u8))
             {
                 reader.Read();
-                description = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                description = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("sha256"u8))
             {
                 reader.Read();
-                sha256 = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim().ToLowerInvariant() : string.Empty;
+                sha256 = ReadStringOrSkip(ref reader, string.Empty, trim: true).ToLowerInvariant();
             }
             else if (reader.ValueTextEquals("sizeBytes"u8))
             {
@@ -329,22 +329,22 @@ public sealed class CatalogManifest
             else if (reader.ValueTextEquals("downloadUrl"u8))
             {
                 reader.Read();
-                downloadUrl = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                downloadUrl = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("thumbnailUrl"u8))
             {
                 reader.Read();
-                thumbnailUrl = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                thumbnailUrl = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("minHubVersion"u8))
             {
                 reader.Read();
-                minHubVersion = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? "0.1.0").Trim() : "0.1.0";
+                minHubVersion = ReadStringOrSkip(ref reader, "0.1.0", trim: true);
             }
             else if (reader.ValueTextEquals("publishedAt"u8))
             {
                 reader.Read();
-                publishedAt = reader.TokenType == JsonTokenType.String ? (reader.GetString() ?? string.Empty).Trim() : string.Empty;
+                publishedAt = ReadStringOrSkip(ref reader, string.Empty, trim: true);
             }
             else if (reader.ValueTextEquals("tags"u8))
             {
@@ -394,6 +394,18 @@ public sealed class CatalogManifest
             Tags = tags != null ? tags.ToArray() : Array.Empty<string>(),
             PublishedAt = publishedAt,
         };
+    }
+
+    private static string ReadStringOrSkip(ref Utf8JsonReader reader, string fallback, bool trim)
+    {
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string value = reader.GetString() ?? fallback;
+            return trim ? value.Trim() : value;
+        }
+
+        reader.Skip();
+        return fallback;
     }
 
     private static bool ValidateGameEntry(CatalogGameEntry entry, out string error)

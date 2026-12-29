@@ -5,7 +5,7 @@ export const RESEND_API_URL = "https://api.resend.com/emails";
 export const MAX_RECENT_ERROR_WARN_LINES = 60;
 const RESEND_TIMEOUT_MS = 15_000;
 const MAX_INLINE_LOG_LINE_LENGTH = 1000;
-const ERROR_WARN_LINE_PATTERN = /\[(ERROR|WARN(?:ING)?)\]/i;
+const ERROR_WARN_LINE_PATTERN = /\[\s*(FATAL|ERROR|WARN(?:ING)?)\s*\]/i;
 const BASE64_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

@@ -233,7 +233,7 @@ jobs:
             domain.endsWith('.test');
 
           const secretPatterns = [
-            { name: 'Resend API Key', re: /\bre_[A-Za-z0-9]{20,}\b/g },
+            { name: 'Resend API Key', re: /\bre_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}\b|\bre_[A-Za-z0-9]{20,}\b/g },
             { name: 'GitHub PAT', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
             { name: 'GitHub Fine-Grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g },
             { name: 'AWS Access Key', re: /\bAKIA[0-9A-Z]{16}\b/g },

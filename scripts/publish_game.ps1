@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
-    Exports a Sensor Wall game plugin, verifies its SimTests suite passes, and creates
-    or updates the GitHub Release (game-<slug>-v<version>) with the zip and SHA256SUMS.txt.
+    Verifies a Sensor Wall game plugin's SimTests suite passes, exports the plugin archive
+    and catalog metadata, and creates or updates the GitHub Release (game-<slug>-v<version>)
+    with the zip and SHA256SUMS.txt.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game target-pop -DryRun
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game target-pop
@@ -79,6 +80,41 @@ function Find-SimTestsProject {
     return $null
 }
 
+function Ensure-BringSdk {
+    param([Parameter(Mandatory = $true)][string]$RepoRoot)
+
+    $propsPath = Join-Path $RepoRoot '.bring-sdk.props'
+    $getSdkScript = Join-PathSegments $RepoRoot @('scripts', 'get_sdk.ps1')
+
+    $sdkValid = $false
+    if (Test-Path -LiteralPath $propsPath) {
+        try {
+            [xml]$xml = Get-Content -LiteralPath $propsPath -Raw
+            $node = $xml.SelectSingleNode('//BringSdkDir')
+            if ($null -ne $node -and -not [string]::IsNullOrWhiteSpace($node.InnerText)) {
+                $candidate = $node.InnerText.Trim()
+                if (Test-Path -LiteralPath (Join-PathSegments $candidate @('src', 'BringEngine', 'BringEngine.csproj'))) {
+                    $sdkValid = $true
+                }
+            }
+        }
+        catch {
+            $sdkValid = $false
+        }
+    }
+
+    if (-not $sdkValid) {
+        if (-not (Test-Path -LiteralPath $getSdkScript)) {
+            throw "Bring SDK is not configured (.bring-sdk.props missing) and '$getSdkScript' was not found."
+        }
+        Write-Host '[publish_game] .bring-sdk.props missing or invalid; running scripts/get_sdk.ps1...'
+        & $getSdkScript | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "scripts/get_sdk.ps1 failed with exit code $LASTEXITCODE."
+        }
+    }
+}
+
 # --- Main ---
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -99,30 +135,11 @@ if ([string]::IsNullOrWhiteSpace($gameVersion)) {
     throw "game.json is missing required 'version'."
 }
 
-# 1. Run export_game.ps1
-$exportScript = Join-PathSegments $repoRoot @('scripts', 'export_game.ps1')
-if (-not (Test-Path -LiteralPath $exportScript)) {
-    throw "Export script not found: '$exportScript'."
-}
+# Ensure Bring Engine SDK is cached & .bring-sdk.props is present before running SimTests on fresh checkouts
+Ensure-BringSdk -RepoRoot $repoRoot
 
-Write-Host "[publish_game] Step 1/3: Exporting '$Game' v$gameVersion..."
-$exportParams = @{
-    Game          = $Game
-    RepoOwner     = $RepoOwner
-    RepoName      = $RepoName
-    Configuration = $Configuration
-    OutDir        = $OutDir
-}
-if ($SkipManifestUpdate) {
-    $exportParams['SkipManifestUpdate'] = $true
-}
-& $exportScript @exportParams
-if ($LASTEXITCODE -ne 0) {
-    throw "export_game.ps1 failed for '$Game' (exit code $LASTEXITCODE)."
-}
-
-# 2. Verify SimTests passes for <slug>
-Write-Host "[publish_game] Step 2/3: Running SimTests for '$Game'..."
+# 1. Verify SimTests passes for <slug> BEFORE export_game.ps1 so failing simulations never dirty catalog/
+Write-Host "[publish_game] Step 1/3: Running SimTests for '$Game'..."
 $simTestsProj = Find-SimTestsProject -GameDir $gameDir
 if (-not $simTestsProj) {
     throw "SimTests project not found under '$gameDir\tests' (expected tests/SimTests/SimTests.csproj or tests/SimTests.csproj)."
@@ -138,6 +155,28 @@ else {
 }
 if ($LASTEXITCODE -ne 0) {
     throw "SimTests failed for '$Game' ('$simTestsProj', exit code $LASTEXITCODE)."
+}
+
+# 2. Run export_game.ps1
+$exportScript = Join-PathSegments $repoRoot @('scripts', 'export_game.ps1')
+if (-not (Test-Path -LiteralPath $exportScript)) {
+    throw "Export script not found: '$exportScript'."
+}
+
+Write-Host "[publish_game] Step 2/3: Exporting '$Game' v$gameVersion..."
+$exportParams = @{
+    Game          = $Game
+    RepoOwner     = $RepoOwner
+    RepoName      = $RepoName
+    Configuration = $Configuration
+    OutDir        = $OutDir
+}
+if ($SkipManifestUpdate) {
+    $exportParams['SkipManifestUpdate'] = $true
+}
+& $exportScript @exportParams
+if ($LASTEXITCODE -ne 0) {
+    throw "export_game.ps1 failed for '$Game' (exit code $LASTEXITCODE)."
 }
 
 # 3. Prepare release assets (zip + SHA256SUMS.txt)

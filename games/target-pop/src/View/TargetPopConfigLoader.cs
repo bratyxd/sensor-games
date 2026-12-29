@@ -13,29 +13,56 @@ public static class TargetPopConfigLoader
 {
     public static TargetPopTuning LoadOrDefault(string gameRootDir)
     {
-        TargetPopTuning t = TargetPopTuning.Default();
         if (string.IsNullOrWhiteSpace(gameRootDir))
         {
-            return t;
+            return TargetPopTuning.Default();
         }
 
         string path = Path.Combine(gameRootDir, "assets", "tuning.json");
         if (!File.Exists(path))
+        {
+            return TargetPopTuning.Default();
+        }
+
+        try
+        {
+            ReadOnlySpan<byte> bytes = File.ReadAllBytes(path);
+            return ParseOrDefault(bytes);
+        }
+        catch
+        {
+            return TargetPopTuning.Default();
+        }
+    }
+
+    public static TargetPopTuning ParseOrDefault(ReadOnlySpan<byte> bytes)
+    {
+        TargetPopTuning t = TargetPopTuning.Default();
+        if (bytes.IsEmpty)
         {
             return t;
         }
 
         try
         {
-            ReadOnlySpan<byte> bytes = File.ReadAllBytes(path);
             if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             {
                 bytes = bytes.Slice(3);
             }
 
             var r = new Utf8JsonReader(bytes, isFinalBlock: true, state: default);
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
+            {
+                return t;
+            }
+
             while (r.Read())
             {
+                if (r.TokenType == JsonTokenType.EndObject)
+                {
+                    break;
+                }
+
                 if (r.TokenType != JsonTokenType.PropertyName)
                 {
                     continue;
@@ -69,8 +96,10 @@ public static class TargetPopConfigLoader
                 else if (r.ValueTextEquals("min_target_spacing_u"u8)) { ReadFix(ref r, ref t.MinTargetSpacingU, 0.05f, 0.35f); }
                 else
                 {
-                    r.Read();
-                    r.Skip();
+                    if (r.Read())
+                    {
+                        r.Skip();
+                    }
                 }
             }
         }
@@ -84,19 +113,35 @@ public static class TargetPopConfigLoader
 
     private static void ReadFix(ref Utf8JsonReader r, ref Fix32 dst, float min, float max)
     {
-        r.Read();
-        if (r.TokenType == JsonTokenType.Number && r.TryGetSingle(out float v) && float.IsFinite(v))
+        if (!r.Read())
         {
-            dst = Fix32.FromFloat(DetMath.Clamp(v, min, max));
+            return;
+        }
+
+        if (r.TokenType == JsonTokenType.Number && r.TryGetDouble(out double v) && double.IsFinite(v))
+        {
+            dst = Fix32.FromFloat((float)Math.Clamp(v, min, max));
+        }
+        else
+        {
+            r.Skip();
         }
     }
 
     private static void ReadInt(ref Utf8JsonReader r, ref int dst, int min, int max)
     {
-        r.Read();
+        if (!r.Read())
+        {
+            return;
+        }
+
         if (r.TokenType == JsonTokenType.Number && r.TryGetInt32(out int v))
         {
             dst = Math.Clamp(v, min, max);
+        }
+        else
+        {
+            r.Skip();
         }
     }
 }
