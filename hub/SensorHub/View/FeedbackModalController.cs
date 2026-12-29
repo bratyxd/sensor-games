@@ -132,7 +132,7 @@ public sealed class FeedbackModalController
             _clientValidationError = string.Empty;
         }
 
-        // Include technical diagnostics toggle
+        // Include technical diagnostics & full session log toggle
         UiStyle togStyle = UiStyle.DefaultContainer();
         togStyle.Width = UiSize.Percent(1f);
         togStyle.Height = UiSize.Fixed(34f);
@@ -144,7 +144,7 @@ public sealed class FeedbackModalController
         UiSystem.Toggle(
             ref ui,
             StringId.Hash("fb_tog_diag"),
-            "Include non-PII technical diagnostics (Hub/game state, LiDAR status, recent logs)",
+            "Include game diagnostics & full log (non-PII Hub/game state & engine.log)",
             ref _includeDiagnostics,
             in togStyle,
             in world.Assets);
@@ -215,13 +215,33 @@ public sealed class FeedbackModalController
 
     private void TryStartSubmit(HubRuntimeState hub)
     {
+        lock (_sync)
+        {
+            if (_isSubmitting)
+            {
+                return;
+            }
+        }
+
         string title = _titleInput.ToString();
         string description = _descriptionInput.ToString();
+
+        var validationProbe = new FeedbackSubmissionRequest
+        {
+            Title = title,
+            Description = description,
+        };
+        if (!FeedbackClientService.ValidateClientInput(validationProbe, out string valErr))
+        {
+            _clientValidationError = valErr;
+            return;
+        }
 
         string? gameId = hub.ScreenMode == HubScreenMode.InGame ? hub.PluginHost.ActiveManifest?.Id : null;
         string? gameVersion = hub.ScreenMode == HubScreenMode.InGame ? hub.PluginHost.ActiveManifest?.Version : null;
 
         string? diagnostics = null;
+        string? logText = null;
         if (_includeDiagnostics)
         {
             string? gameDiagText = null;
@@ -236,6 +256,11 @@ public sealed class FeedbackModalController
             }
 
             diagnostics = BuildDiagnosticsSafe(hub, gameId, gameVersion, gameDiagText);
+            string sessionLog = ReadSessionLogSafe(hub);
+            if (!string.IsNullOrEmpty(sessionLog))
+            {
+                logText = sessionLog;
+            }
         }
 
         var req = new FeedbackSubmissionRequest
@@ -246,13 +271,8 @@ public sealed class FeedbackModalController
             GameVersion = gameVersion,
             HubVersion = HubVersion.Current,
             Diagnostics = diagnostics,
+            LogText = logText,
         };
-
-        if (!FeedbackClientService.ValidateClientInput(req, out string valErr))
-        {
-            _clientValidationError = valErr;
-            return;
-        }
 
         string endpoint = hub.EffectiveFeedbackUrl;
         string appId = hub.EffectiveFeedbackAppId;
@@ -285,9 +305,15 @@ public sealed class FeedbackModalController
             lidarStatus: hub.LidarStatus,
             lidarPort: hub.LidarActivePort.Length > 0 ? hub.LidarActivePort.ToString() : hub.PreferredComPort.ToString(),
             calibration: in hub.Calibration,
-            bgCaptured: hub.LidarDetector.BgCaptured != 0,
+            bgCaptured: hub.LidarDetector.BgCaptured != 0);
+    }
+
+    private unsafe string ReadSessionLogSafe(HubRuntimeState hub)
+    {
+        return FeedbackClientService.ReadSessionLogSafe(
             logFilePath: hub.LogFilePath,
-            activeLog: (LogState*)_logPtr);
+            activeLog: (LogState*)_logPtr,
+            maxChars: FeedbackClientService.MaxLogTextLength);
     }
 
     private async Task SubmitFeedbackTaskAsync(

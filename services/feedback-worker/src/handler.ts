@@ -9,12 +9,16 @@ import {
   hashClientIp,
   parseRateLimitConfig,
 } from "./rateLimit";
-import type { Env, HandlerDependencies } from "./types";
+import { parseRetentionDays, pruneExpiredRecords } from "./retention";
+import type { Env, ExecutionContextLike, HandlerDependencies } from "./types";
 import {
   isJsonContentType,
   readBoundedBodyText,
   validateFeedbackPayload,
 } from "./validation";
+
+export const D1_DIAGNOSTICS_MAX_LENGTH = 1024;
+const DIAGNOSTICS_TRUNCATION_SUFFIX = "\n...[truncated]";
 
 const BASE_SECURITY_HEADERS: Record<string, string> = {
   "Content-Type": "application/json; charset=utf-8",
@@ -22,6 +26,55 @@ const BASE_SECURITY_HEADERS: Record<string, string> = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
+
+export function summarizeDiagnosticsForD1(
+  diagnostics: string | null,
+  maxLength: number = D1_DIAGNOSTICS_MAX_LENGTH,
+): string | null {
+  if (!diagnostics || diagnostics.length === 0) {
+    return null;
+  }
+  if (diagnostics.length <= maxLength) {
+    return diagnostics;
+  }
+  if (maxLength <= DIAGNOSTICS_TRUNCATION_SUFFIX.length) {
+    return diagnostics.slice(0, maxLength);
+  }
+
+  let end = maxLength - DIAGNOSTICS_TRUNCATION_SUFFIX.length;
+  // Avoid slicing in the middle of a UTF-16 surrogate pair.
+  if (
+    end > 0 &&
+    end < diagnostics.length &&
+    diagnostics.charCodeAt(end - 1) >= 0xd800 &&
+    diagnostics.charCodeAt(end - 1) <= 0xdbff
+  ) {
+    end -= 1;
+  }
+
+  return `${diagnostics.slice(0, end).trimEnd()}${DIAGNOSTICS_TRUNCATION_SUFFIX}`;
+}
+
+function scheduleOpportunisticPrune(
+  env: Env,
+  nowMs: number,
+  ctx?: ExecutionContextLike,
+): void {
+  if (!ctx || typeof ctx.waitUntil !== "function") {
+    return;
+  }
+
+  const retentionDays = parseRetentionDays(env);
+  try {
+    ctx.waitUntil(
+      pruneExpiredRecords(env.FEEDBACK_DB, retentionDays, nowMs).catch(() => {
+        // Non-blocking opportunistic cleanup: swallow errors so requests never fail.
+      }),
+    );
+  } catch {
+    // Ignore waitUntil scheduling errors in unusual runtime contexts.
+  }
+}
 
 export function createJsonResponse(
   body: unknown,
@@ -132,6 +185,10 @@ async function handleFeedbackPost(
   const fromEmail = env.FEEDBACK_FROM_EMAIL?.trim() || DEFAULT_FROM_EMAIL;
   const createdAtIso = new Date(nowMs).toISOString();
   const feedback = validation.data;
+  // Keep D1 rows compact: NEVER store `logText` in D1, and cap stored
+  // `diagnostics` to a compact summary (<= 1,024 chars) while the full
+  // diagnostics & log attachment are delivered via Resend email.
+  const compactDiagnostics = summarizeDiagnosticsForD1(feedback.diagnostics);
 
   // Strictly atomic Feedback ID allocation via SQLite INTEGER PRIMARY KEY AUTOINCREMENT.
   const inserted = await env.FEEDBACK_DB.prepare(
@@ -156,7 +213,7 @@ async function handleFeedbackPost(
       feedback.gameId,
       feedback.gameVersion,
       feedback.hubVersion,
-      feedback.diagnostics,
+      compactDiagnostics,
       ipHash,
     )
     .first<{ id: number | bigint }>();
@@ -172,6 +229,9 @@ async function handleFeedbackPost(
       500,
     );
   }
+
+  // Run opportunistic 30-day retention cleanup asynchronously after allocation.
+  scheduleOpportunisticPrune(env, nowMs, deps.ctx);
 
   const emailPayload = buildFeedbackEmail(
     feedbackId,

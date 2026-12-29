@@ -1,4 +1,4 @@
-import { bindings, defineConfig } from "cf/config";
+import { bindings, defineConfig, triggers } from "cf/config";
 import * as entrypoint from "./src/index" with { type: "cf-worker" };
 
 // Cloudflare Workers configuration for the Sensor Wall Hub Feedback mini-service.
@@ -13,6 +13,8 @@ export default defineConfig({
     compatibilityDate: "2025-03-01",
     entrypoint,
     workersDev: true,
+    // Daily 03:00 UTC cron trigger for automatic 30-day D1 retention cleanup.
+    triggers: [triggers.scheduled({ schedule: "0 3 * * *" })],
     env: {
       // Run `scripts/deploy_feedback_worker.ps1` (or `npx cf d1 create --name sensor-games-feedback-db`)
       // and replace `id` with your created D1 database UUID before deploying.
@@ -29,6 +31,8 @@ export default defineConfig({
       // Per-IP sliding window rate limit (default: 5 requests per 10 minutes).
       RATE_LIMIT_MAX_REQUESTS: bindings.text("5"),
       RATE_LIMIT_WINDOW_SECONDS: bindings.text("600"),
+      // Automatic D1 feedback retention window in days (default: 30).
+      RETENTION_DAYS: bindings.text("30"),
     },
   },
 });

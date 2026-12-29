@@ -171,6 +171,8 @@ public sealed class StartupCheckReport
 
     public int HealthyGames { get; init; }
 
+    public int PrunedLogFiles { get; init; }
+
     public string[] GamesNeedingRefresh { get; init; } = Array.Empty<string>();
 
     public string[] RestoredBackupGames { get; init; } = Array.Empty<string>();
@@ -192,6 +194,7 @@ public sealed class StartupCheckReport
             w.WriteBoolean("restoredFromBackupState"u8, RestoredFromBackupState);
             w.WriteNumber("totalGames"u8, TotalGames);
             w.WriteNumber("healthyGames"u8, HealthyGames);
+            w.WriteNumber("prunedLogFiles"u8, PrunedLogFiles);
 
             w.WriteStartArray("gamesNeedingRefresh"u8);
             for (int i = 0; i < GamesNeedingRefresh.Length; i++)
@@ -237,10 +240,15 @@ public static class HubStateStorage
     public const string TmpFolderName = "_tmp";
     public const string StagingFolderName = "_staging";
     public const string OldSuffix = ".old";
+    public const string LogsFolderName = "Logs";
+    public const string ActiveLogFileName = "engine.log";
+    public const int DefaultLogRetentionDays = 30;
 
     public static string GetStatePath(string dataDir) => Path.Combine(dataDir, StateFileName);
 
     public static string GetRefreshLockPath(string dataDir) => Path.Combine(dataDir, RefreshLockFileName);
+
+    public static string GetLogsDir(string dataDir) => Path.Combine(dataDir, LogsFolderName);
 
     public static string GetGamesRootDir(string dataDir) => Path.Combine(dataDir, GamesFolderName);
 
@@ -544,6 +552,9 @@ public static class HubStateStorage
             SaveAtomic(dataDir, state);
         }
 
+        // 5. Client-side 30-day local log retention cleanup (<1 ms, non-recursive, never touches active engine.log)
+        int prunedLogFiles = PruneOldLogFiles(GetLogsDir(dataDir));
+
         string banner = BuildSummaryBanner(recoveredCrash, restoredFromBackup, needsRefresh, restoredBackupGames);
         sw.Stop();
 
@@ -554,11 +565,78 @@ public static class HubStateStorage
             RestoredFromBackupState = restoredFromBackup,
             TotalGames = state.Games.Count,
             HealthyGames = healthyCount,
+            PrunedLogFiles = prunedLogFiles,
             GamesNeedingRefresh = needsRefresh.ToArray(),
             RestoredBackupGames = restoredBackupGames.ToArray(),
             CleanedTempArtifacts = cleanedArtifacts.ToArray(),
             SummaryBanner = banner,
         };
+    }
+
+    /// <summary>
+    /// Best-effort, non-recursive local log retention cleanup for <c>&lt;dataDir&gt;\Logs\</c>.
+    /// Deletes archived/rotated log files (<c>*.log</c>, <c>*.log.*</c>, <c>*.txt</c>) whose
+    /// <c>LastWriteTimeUtc</c> is older than <paramref name="maxAgeDays"/> while always skipping
+    /// the active <c>engine.log</c> and never throwing on locked or inaccessible files.
+    /// </summary>
+    public static int PruneOldLogFiles(string logsDir, int maxAgeDays = DefaultLogRetentionDays, DateTime? utcNow = null)
+    {
+        if (string.IsNullOrWhiteSpace(logsDir) || maxAgeDays <= 0 || !Directory.Exists(logsDir))
+        {
+            return 0;
+        }
+
+        DateTime nowUtc = utcNow.HasValue
+            ? (utcNow.Value.Kind == DateTimeKind.Local ? utcNow.Value.ToUniversalTime() : utcNow.Value)
+            : DateTime.UtcNow;
+        DateTime cutoffUtc = nowUtc - TimeSpan.FromDays(maxAgeDays);
+
+        int pruned = 0;
+        try
+        {
+            foreach (string filePath in Directory.EnumerateFiles(logsDir, "*", SearchOption.TopDirectoryOnly))
+            {
+                string fileName = Path.GetFileName(filePath);
+                if (string.IsNullOrWhiteSpace(fileName) ||
+                    string.Equals(fileName, ActiveLogFileName, StringComparison.OrdinalIgnoreCase) ||
+                    !IsArchivableLogFileName(fileName))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    DateTime lastWriteUtc = File.GetLastWriteTimeUtc(filePath);
+                    if (lastWriteUtc < cutoffUtc)
+                    {
+                        File.Delete(filePath);
+                        pruned++;
+                    }
+                }
+                catch
+                {
+                    // Locked or concurrently removed log file — skip silently without interrupting startup.
+                }
+            }
+        }
+        catch
+        {
+            // Non-fatal: never interrupt Hub startup on log directory enumeration errors.
+        }
+
+        return pruned;
+    }
+
+    private static bool IsArchivableLogFileName(string fileName)
+    {
+        if (fileName.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ||
+            fileName.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        int markerIdx = fileName.IndexOf(".log.", StringComparison.OrdinalIgnoreCase);
+        return markerIdx > 0 && markerIdx + 5 < fileName.Length;
     }
 
     public static bool CheckGameFilesLightweight(string gamesRootDir, InstalledGameRecord game)

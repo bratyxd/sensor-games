@@ -31,6 +31,62 @@ diagnostic string.
 
 ---
 
+## NON-NEGOTIABLE CORE MANDATE: Soft-Ball-Throw-ONLY Wall Gameplay (For Children)
+
+Every sensor game built with this skill runs on a **projected classroom / activity-center
+interactive wall** where **children throw soft foam/PU balls at the wall (or touch/slap it)**.
+This physical reality is the **non-negotiable foundation** of every design, input, UI, and
+engineering decision:
+
+1. **ONLY Discrete Wall-Impact / Touch Inputs (`WallHitInput (u, v)`):**
+   - Throwing soft balls at the projected wall (producing discrete point impacts `(u, v)`)
+     **IS** the core gameplay mechanic — never an afterthought or thin wrapper around a
+     desktop/console control scheme.
+2. **ZERO Keyboard / Gamepad / Mouse-Hover / Click-and-Drag / Hold-to-Charge Gameplay:**
+   - **Every single player interaction** — starting the game, choosing modes or difficulty,
+     toggling Kindergarten mode, playing every mechanic, triggering power-ups, and hitting
+     **"Play Again"** — MUST be **100% playable purely by throwing soft balls at large
+     on-wall targets**.
+   - **NEVER** assume hover states, continuous cursor tracking, click-and-drag gestures,
+     swipe trails, double-taps, hold-to-charge actions, right-click, or keyboard/controller
+     inputs for players.
+   - Keyboard and mouse belong **strictly to adult staff** via `SensorHub`'s `ESC` overlay or
+     dev **Mouse Test** mode (which itself maps clicks to discrete `WallHitInput (u, v)`).
+3. **Designed Specifically for Children Throwing Soft Balls:**
+   - **Ball Flight Time & Child Throw Accuracy:** Account for **`~0.2–0.5 s`** ball flight
+     time and real child throw accuracy. Targets MUST be **big, bold, generously sized
+     (`>= 18–26 cm` physical diameter)**, forgiving on speed and timing, high-contrast
+     against projected walls, and unmistakable from **`2–3 meters`** away.
+   - **Multi-Child Simultaneous Throws (`1–4+` Kids):** Multiple children regularly throw at
+     the same wall together. **ALWAYS** process **EVERY** `WallHitInput` in `input.Hits`
+     every tick (**NEVER `break` after the first hit**), design mechanics that thrive with
+     **1–4+ kids throwing simultaneously**, and avoid single-cursor or single-avatar
+     bottlenecks where kids collide over one pointer.
+   - **Immediate Impact-Point Gratification:** **EVERY** throw impact `(u, v)` MUST trigger
+     immediate visual + audio response right at the impact spot `(canvasX, canvasY)` — a
+     juicy burst/pop/physics impulse on hit, AND a friendly ripple/spark + soft thud on miss
+     so children immediately feel the wall reacting to every ball!
+   - **Child-Height Reach & Kindergarten Ergonomics:** Keep core interactive targets and
+     Start / Mode / Replay buttons easily reachable (**`v ∈ [0.25, 0.92]`** in
+     `KindergartenMode`), never hiding mandatory targets near the top edge where small
+     children cannot throw high enough to hit them.
+   - **Visual-First, Zero Reading Walls, Joyful Arcade Pacing:** Young children may not read
+     text — communicate rules through unmistakable visual cues, bold icons, expressive
+     animated targets, and forgiving, joyful arcade loops instead of punishing fail states
+     or text tutorials.
+4. **Ball-Throw-Native Genre Fit (BUILD vs. FORBID):**
+   - **BUILD ball-throw-native mechanics:** popping, splashing, feeding, defending, sorting,
+     painting, catching, knocking, rhythm-impact targets, physics bowling, piñata smashing,
+     breakout / brick-bash, whack-a-mole, monster-feed, color-splash, castle-toppling, and
+     cooperative or split-wall target relays.
+   - **EXPLICITLY FORBID** shoehorning **twin-stick shooters**, **platformers requiring
+     directional d-pads**, **drag-and-drop mouse puzzles**, hover-tooltip strategy UIs, or
+     hold-to-charge mechanics onto the wall! If a prompt names a traditional genre or theme,
+     translate its fantasy into a pure discrete-throw wall mechanic (e.g., throw balls to
+     smash obstacles, launch bounce pads, or bonk enemies ahead of an auto-running hero).
+
+---
+
 ## Core Differences from `bring-game`
 
 Every standard Bring Engine rule from `bring-game` still applies (Zero-OOP data-oriented
@@ -57,12 +113,16 @@ for interactive-wall sensor games:**
    directly; they consume unified zero-GC `WallHitInput { U, V, Source, TickOrTimestamp }`
    in normalized `[0, 1] x [0, 1]` wall space mapped to Bring Engine 720p ortho canvas
    coordinates (`canvasX = u * (720f * aspect)`, `canvasY = (1f - v) * 720f`).
-4. **Interactive-Wall Soft-Ball Ergonomics:** Designed for a `3.0m x 2.0m` projected wall
-   (`~60 cm` above floor with a ball-return ramp), `8–10 cm` soft PU sponge balls thrown from
-   `1.8–2.5 m`: generous hitboxes (`>= 14–20 cm` physical diameter), high-contrast classroom
-   readability, immediate visual/audio impact feedback at `(canvasX, canvasY)`, lower-75%
-   accessibility / optional Kindergarten mode, and **zero** reliance on hover, drag,
-   keyboard-only gameplay, or a visible OS cursor.
+4. **Wall-Hit / Soft-Ball-Throw-ONLY Child Ergonomics:** Designed for children throwing
+   `8–10 cm` soft PU sponge balls from `1.8–2.5 m` at a `3.0m x 2.0m` projected wall
+   (`~60 cm` above floor with a ball-return ramp): **ONLY** discrete `WallHitInput (u, v)`
+   player interactions (ZERO keyboard/gamepad/mouse-hover/click-and-drag/double-tap/
+   hold-to-charge gameplay), ball-throw-native genres only, big bold targets
+   (**`>= 18–26 cm` physical diameter**) forgiving of `~0.2–0.5 s` ball flight time,
+   multi-child `1–4+` simultaneous throws (process EVERY hit in `input.Hits`), immediate
+   visual/audio gratification at `(canvasX, canvasY)` on both hits and misses, child-height
+   reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), visual-first zero-reading-wall rules,
+   and no visible OS cursor.
 5. **Common Overlay & Settings Integration (`SensorHub`):** `SensorHub` renders a permanent
    common overlay on `DepthOrder = 110, LayerMask = 1u << 29` (ESC menu, Settings, Display
    Picker, WallPulse Calibration, Send Feedback, Back to Hub). Games MUST pause/ignore wall
@@ -72,10 +132,12 @@ for interactive-wall sensor games:**
    or Feedback UI inside the game.
 6. **Mandatory Debug & "Bug It Later" Hooks:** Every game MUST ship pure deterministic
    `src/Simulation/` + `tests/SimTests/SimTests.csproj`, zero-reflection `TryGetMetric`,
-   zero-GC `WriteDiagnostics(Span<char>)` (feeding `SensorHub`'s Send Feedback reports with
-   reproducible state), `playtest/round.json` with deterministic `wall_hit (u, v)` steps
-   verified via `SensorHub --headless --playtest-game games/<slug>` + windowed playtest, and
-   explicit cleanup of game-owned `AudioSystem` clips/voices and custom `ShaderHandle`s in
+   zero-GC `WriteDiagnostics(Span<char>)` + clean high-signal `LogSystem` lifecycle/error
+   logging (`SensorHub` attaches `WriteDiagnostics()` **plus the full current-session
+   `engine.log` up to 512 KB** as a downloadable file attachment on Send Feedback emails!),
+   `playtest/round.json` with deterministic `wall_hit (u, v)` steps verified via
+   `SensorHub --headless --playtest-game games/<slug>` + windowed playtest, and explicit
+   cleanup of game-owned `AudioSystem` clips/voices and custom `ShaderHandle`s in
    `Shutdown(in SensorGameHostContext)` so repeated Hub <-> Game switching leaks **0 native
    bytes**.
 7. **Bring Engine Packing & Quality Gates Retained in Full:** Canonical 3-folder layout
@@ -103,9 +165,14 @@ Commit inside `D:\personal\games\sensor-games` after every step that leaves the 
 building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<slug>): ...`,
 `playtest(<slug>): ...`). Never `git init` inside `games/<slug>/`.
 
-1. **Read the brief twice.** List every concrete requirement (theme, ball-throw feel,
-   mechanics, game modes such as Co-op / 1v1 / 2v2 / Relay / Kindergarten, round duration,
-   counts, named references). That checklist is the acceptance gate in step 8.
+1. **Read the brief twice.** List every concrete requirement (theme, ball-throw-native core
+   mechanic — never a twin-stick shooter, d-pad platformer, or drag-and-drop puzzle —
+   100% discrete `WallHitInput (u, v)` flow across start/modes/play/replay, multi-child
+   `1–4+` simultaneous throw support, `>= 18–26 cm` targets with `~0.2–0.5 s` ball
+   flight-time forgiveness, visual-first zero-reading-wall cues, child-height reach
+   `v ∈ [0.25, 0.92]` in `KindergartenMode`, game modes such as Co-op / 1v1 / 2v2 / Relay /
+   Kindergarten, round duration, counts, named references). That checklist is the acceptance
+   gate in step 8.
 2. **References.** For every game, sport, show, artist, style, or link the description names,
    search the web and read or inspect it before designing: what the mechanic is, how it feels
    when adapted to throwing soft balls at a 3m wall, and what it looks like. Record URLs and
@@ -153,6 +220,21 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
    Verify every gate yourself inside `D:\personal\games\sensor-games`:
    - Every item from step 1 is implemented (or explicitly documented in `README.md` with the
      reason).
+   - **Wall-Throw-Only & Child-Ergonomics Acceptance Gate:**
+     - 100% of player flows (Title/Start -> Mode/Difficulty Select -> Core Gameplay &
+       Power-ups -> Round End -> Play Again) operate strictly via discrete `WallHitInput
+       (u, v)` ball throws with **ZERO** keyboard/gamepad/mouse-hover/click-and-drag/
+       double-tap/hold-to-charge requirements (and no twin-stick/d-pad-platformer/
+       drag-and-drop shoehorning).
+     - `StepFixed` processes **EVERY** `WallHitInput` in `input.Hits` every tick (never
+       `break`ing after the first hit) and thrives with 1–4+ children throwing simultaneously
+       (no single-cursor/single-avatar bottleneck).
+     - Targets are big, bold, and forgiving of `~0.2–0.5 s` ball flight time
+       (`>= 18–26 cm` physical diameter), visually self-explanatory (zero reading walls),
+       and mandatory targets/buttons stay inside child-height reach (`v ∈ [0.25, 0.92]` in
+       `KindergartenMode`).
+     - Every throw `(u, v)` — **both hits AND misses** — produces immediate visual + audio
+       feedback right at `(canvasX, canvasY)`.
    - `dotnet build games/<slug>/<GameName>.csproj -c Release` and
      `dotnet test games/<slug>/tests/SimTests/SimTests.csproj -c Release` pass with **0
      warnings** (rules, `ComputeStateHash` determinism, 0 GC bytes, 0 native leaks, overlay
@@ -185,7 +267,9 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
        classroom-projector contrast, no HUD overlap with the Hub overlay corner or
        `ProfilerOverlay` (`TopRight`, `480 x 236`).
      - Confirm `WriteDiagnostics` output includes game id/version, seed, tick, mode/phase,
-       score, entity counts, and recent hits with zero PII.
+       score, entity counts, and recent hits with zero PII, and confirm clean `LogSystem`
+       lifecycle/error logging (which `SensorHub` attaches alongside `WriteDiagnostics()` as
+       the full current-session `engine.log`, up to 512 KB, on Send Feedback emails).
    - Confirm Hub <-> Game <-> Hub plugin switching (or repeated playtest unload/reload) leaks
      **0 native bytes** (`Shutdown` explicitly unloads all game audio clips/voices & custom
      shaders).
@@ -208,12 +292,21 @@ references, or this conversation. Write it ONLY after grepping `$sdk/src/BringEn
 in order:
 
 1. **Brief.** The description word for word, plus the step 1 acceptance checklist.
-2. **Interactive-Wall Design.** The game in a paragraph; ball-throw feel ("what does hitting
-   the wall feel like?"); player modes (Co-op / 1v1 / 2v2 / 3v3 / Relay) & round timer
-   (45–90 s); physical hitbox sizes in cm & normalized wall units (`>= 14–20 cm` diameter);
-   lower-75% / Kindergarten reachability plan; screens/phases (Title/Mode Select -> Active
-   Round -> Round Summary + Play Again wall button); win/lose/restart rules;
-   `input.RuntimeFlags.IsOverlayOpen` pause handling; reference takeaways; and assumptions.
+2. **Interactive-Wall Design.** The game in a paragraph; **ball-throw-native mechanic**
+   justification (popping/splashing/feeding/defending/sorting/painting/catching/knocking/
+   rhythm-impact/bowling/piñata/breakout/whack-a-mole/monster-feed/color-splash — NEVER a
+   twin-stick shooter, d-pad platformer, or drag-and-drop puzzle); ball-throw feel ("what
+   does hitting the wall feel like on hit AND on miss?"); 100% discrete `WallHitInput (u, v)`
+   player interaction map (Start, Mode/Difficulty Select, Power-ups, Play Again — ZERO
+   keyboard/gamepad/hover/drag/double-tap/hold-to-charge); multi-child simultaneous-throw
+   plan (`1–4+` kids throwing together, no single-cursor bottleneck); player modes (Co-op /
+   1v1 / 2v2 / 3v3 / Relay) & joyful arcade round timer (45–90 s); physical hitbox sizes in
+   cm & normalized wall units (**`>= 18–26 cm` diameter**, forgiving of `~0.2–0.5 s` ball
+   flight time); child-height reach & `KindergartenMode` plan (**`v ∈ [0.25, 0.92]`**, no
+   top-edge-only mandatory targets); visual-first zero-reading-wall communication plan;
+   screens/phases (Title/Mode Select -> Active Round -> Round Summary + huge Play Again wall
+   target); win/lose/restart rules; `input.RuntimeFlags.IsOverlayOpen` pause handling;
+   reference takeaways; and assumptions.
 3. **Data & Authoring.**
    - `game.json` (`SensorGameManifest` values) and optional `<GameName>.bproj`
      (`startup_scene`, when opening scenes in `BringEditor`).
@@ -244,8 +337,10 @@ in order:
    - `src/Simulation/` (pure unmanaged structs + `static unsafe` `GameSimSystems`, `Fix32`/
      `FixVec2`/`FixVec3`/`DetMath`/`DetRng`, SoA arrays): `GameSimState`, `TuningConfig`,
      `SimEventKind`, `SimEvent`, recent-hit ring buffer (`WallHitBuffer` or fixed array),
-     `StepFixed` consuming `input.Hits` (`ReadOnlySpan<WallHitInput>`, iterating ALL hits in
-     the tick + respecting `input.RuntimeFlags.IsOverlayOpen` and `IsKindergartenMode`),
+     `StepFixed` consuming `input.Hits` (`ReadOnlySpan<WallHitInput>`, iterating **EVERY**
+     hit in the tick — NEVER `break`ing after the first hit, ZERO required keyboard/gamepad/
+     hover/drag player inputs — while respecting `input.RuntimeFlags.IsOverlayOpen` and
+     `IsKindergartenMode`),
      `ComputeStateHash`, `TryGetMetric`, `WriteDiagnostics`, and every unit test in
      `tests/SimTests/SimTests.csproj`.
    - `src/View/`: `GameAssets` bundles (`bundles/main.bpack` + optional scene bundles),
@@ -271,10 +366,12 @@ in order:
    tuning keys, `SimTests` check, and `SensorHub --playtest-game` metric/screenshot check).
    Each line = one clean commit.
 8. **Play-test (`playtest/round.json`).** Step-by-step deterministic wall-hit script using
-   `wall_hit (u, v)` covering: start screen -> throw at mode button -> hit active target(s) ->
-   miss feedback check -> screenshot pairs 2 frames apart across hit & major event -> verify
-   `input.RuntimeFlags.IsOverlayOpen` pause (in `SimTests`) -> finish round -> restart round,
-   with exact `sim:*` and `engine:*` assertions.
+   **ONLY** discrete `wall_hit (u, v)` steps for player interactions (proving zero keyboard/
+   gamepad/hover/drag reliance!) covering: start screen -> throw at mode button -> hit active
+   target(s) including simultaneous multi-hit ticks -> miss feedback check -> screenshot
+   pairs 2 frames apart across hit & major event -> verify `input.RuntimeFlags.IsOverlayOpen`
+   pause (in `SimTests`) -> finish round -> restart round via Play Again wall target, with
+   exact `sim:*` and `engine:*` assertions.
 
 ---
 
@@ -291,6 +388,7 @@ Implement the interactive-wall sensor game planned in D:\personal\games\sensor-g
 - Sensor SDK: D:\personal\games\sensor-games\sdk\SensorGame.Sdk\. Read ISensorGamePlugin.cs, SensorGameHostContext.cs, SensorGameManifest.cs, WallCalibration.cs, WallHitTypes.cs, DiagnosticsFormatter.cs, and PlaytestScript.cs first. Grep real types/fields before writing code.
 - Rules: read <absolute path of this SKILL.md> in full. All sections are binding, along with $sdk/AGENTS.md wherever this skill is silent.
 - Build every feature in PLAN.md in order, committing inside D:\personal\games\sensor-games with specific `git add` paths after each working feature (never `git init` inside games/<slug>/). Verify `dotnet build`, `dotnet test games/<slug>/tests/SimTests/SimTests.csproj`, `BringPacker`, and `SensorHub --headless --playtest-game games/<slug>` at each feature; then add assets + CREDITS.md, thumbnail.png, and full playtest/round.json.
+- Core product mandate (NON-NEGOTIABLE): 100% soft-ball-throw-ONLY gameplay via discrete `WallHitInput (u, v)` for children! Process EVERY hit in `input.Hits` every tick (never `break` on first hit), support 1–4+ simultaneous kids, use big bold `>= 18–26 cm` targets forgiving of `~0.2–0.5 s` ball flight time, immediate impact-point visual+audio feedback on BOTH hits and misses, child-height reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), visual-first zero-reading-wall UX, and ZERO keyboard/gamepad/mouse-hover/drag/double-tap/hold-to-charge player controls.
 - Never embed any personal email address or secret anywhere. Never open COM ports or duplicate Hub overlay/calibration/settings/feedback UI.
 - Ask nothing. Where PLAN.md is wrong or silent, decide and log the decision under "Deviations" at the end of PLAN.md.
 - Final message: features done, deviations, measured DRAWS/SETPASS, and anything not verified.
@@ -329,11 +427,11 @@ and field names before writing code.
 |---|---|---|
 | `SensorGameManifest GetMetadata()` | Cold (load) | Returns manifest matching `game.json` (`id`, `name`, `version`, `entryType`, `minHubVersion`, etc.). |
 | `bool Initialize(in SensorGameHostContext host, string gameRootDir)` | Main Thread (quiescent barrier) | Allocates simulation/view tables via `host.Allocators` (`GameAllocators*`), loads `assets/tuning.json` (`Utf8JsonReader`), registers bundles (`bundles/main.bpack` etc. on `host.Bundles`) & scenes (`host.Scenes`), loads authored `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json`, loads game `AudioSystem` clips (caching every `AudioClipHandle` for `Shutdown`), logs init via `host.LogInfo(...)`. |
-| `void StepFixed(in SensorGameFrameInput input, float dt)` | Logic Thread (0 GC) | Pure deterministic `Fix32` simulation tick (`1/60s`). If `input.RuntimeFlags.IsOverlayOpen` is true, pause timers/spawns and ignore wall hits! Otherwise iterate ALL `WallHitInput` items in `input.Hits` + fallback `input.Input`, honor `input.RuntimeFlags.IsKindergartenMode`, update rules, append `SimEvent`s, and record recent hits in a fixed ring buffer for `WriteDiagnostics`. |
+| `void StepFixed(in SensorGameFrameInput input, float dt)` | Logic Thread (0 GC) | Pure deterministic `Fix32` simulation tick (`1/60s`). If `input.RuntimeFlags.IsOverlayOpen` is true, pause timers/spawns and ignore wall hits! Otherwise iterate **EVERY** `WallHitInput` in `input.Hits` (NEVER `break` after the first hit; **ZERO** keyboard/gamepad/hover/drag player gameplay inputs), honor `input.RuntimeFlags.IsKindergartenMode`, update rules, append `SimEvent`s (including miss-impact events for immediate wall gratification), and record recent hits in a fixed ring buffer for `WriteDiagnostics`. |
 | `void ViewSync(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Reads `GameSimState`, drains `SimEvent`s, drives handle-safe sprites/rigs/meshes/particles/tweens/SDF text in `host.World`, triggers `AudioSystem` SFX (only when `host.RuntimeFlags.IsSoundEnabled` is true, scaled by `host.RuntimeFlags.MasterVolume`), updates `SceneSystem.ViewSyncActiveScenes`. NEVER calls SDL3/GPU APIs. |
 | `void ExtractRender(in SensorGameHostContext host, float alpha)` | Logic Thread (0 GC) | Pre-extraction hook executed after `ViewSync` and before Hub extracts the shared `RenderPacket`. Update `*host.ActiveLighting`, `*host.ActivePostFx`, `*host.ActiveClearColor`, or final render transforms on the game's cameras (`DepthOrder <= 100`, never `1u << 29` or `1u << 30`). |
 | `bool TryGetMetric(ReadOnlySpan<char> field, out double value)` | Any (0 GC, 0 reflection) | Exposes `sim:tick`, `sim:score`, `sim:mode`, `sim:phase`, `sim:time_remaining`, `sim:hits_total`, `sim:hits`, `sim:misses`, `sim:active_targets`, and game-specific metrics (support both `sim:<name>` and `<name>`) for `SimTests` and `playtest/round.json`. |
-| `int WriteDiagnostics(Span<char> destination)` | Cold / Feedback (0 GC) | Writes structured non-PII diagnostic text via `DiagnosticsWriter` / `DiagnosticsFormatter` (`SensorGame.Sdk.Debug`) or `Span<char>.TryWrite`: game `id`/`version`, RNG `seed`, `tick`, `mode`/`phase`, `score`, active entity counts, and last N `WallHitInput`s `(u, v, source, tick)`. Attached automatically by `SensorHub` when a user submits **Send Feedback**. |
+| `int WriteDiagnostics(Span<char> destination)` | Cold / Feedback (0 GC) | Writes structured non-PII diagnostic text via `DiagnosticsWriter` / `DiagnosticsFormatter` (`SensorGame.Sdk.Debug`) or `Span<char>.TryWrite`: game `id`/`version`, RNG `seed`, `tick`, `mode`/`phase`, `score`, active entity counts, and last N `WallHitInput`s `(u, v, source, tick)`. When a user submits **Send Feedback**, `SensorHub` attaches this `WriteDiagnostics()` snapshot **plus the full current-session `engine.log` (up to 512 KB)** as a downloadable file attachment on feedback emails! |
 | `void Shutdown(in SensorGameHostContext host)` | Main Thread (quiescent barrier) | **CRITICAL ZERO-LEAK CONTRACT:** Stop and unload ALL game-owned `AudioVoiceHandle`s, `AudioClipHandle`s, `AudioStreamHandle`s, and any custom `ShaderHandle`s; cancel & `Complete` any `JobSystem` handles; release any game-owned native allocations before `SensorHub` tears down `SceneManager`, `BundleManager`, `GameAllocators`, per-game arena, and collectible `AssemblyLoadContext` with **0 native bytes leaked**. |
 | `void OnMainThreadSync(in SensorGameHostContext host)` *(optional default)* | Main Thread (quiescent barrier) | Optional hook for multi-scene transitions or deferred GPU uploads between frames. |
 
@@ -380,17 +478,25 @@ atomic `.tmp` WriteThrough -> `File.Replace` + `.bak` fallback):
    Windows COM ports are exclusive; `SensorHub` keeps the RPLIDAR spinning continuously across
    Hub <-> Game switches (`LidarSerialSystem` + `RplidarProtocol` + `WallHitDetectorSystem`
    in `SensorGame.Sdk.Wall`) and delivers unified hits into `StepFixed` (`input.Hits`).
-2. **Consume unified zero-GC `WallHitInput`:**
+2. **Consume ONLY Unified Zero-GC `WallHitInput (u, v)` for Player Gameplay:**
    - Fields: `float U`, `float V`, `WallHitSource Source` (`Mouse = 0`, `Lidar = 1`,
      `Synthetic = 2`), `ulong TickOrTimestamp`.
    - Normalized wall coordinates `(u, v) ∈ [0, 1] x [0, 1]`: `(0, 0)` = top-left of projected
      active wall, `(1, 1)` = bottom-right.
-   - LiDAR ball hits, `Mouse Test Click` (`MouseX / viewportW, MouseY / viewportH`), and
+   - LiDAR ball hits, dev `Mouse Test Click` (`MouseX / viewportW, MouseY / viewportH`), and
      headless `playtest/round.json` `wall_hit` commands all enter through the **exact same**
      `WallHitInput` pipeline — never branch gameplay rules on `Source`!
-3. **Iterate the entire hit span every tick:** Up to 6 kids throw simultaneously at a 3m wall;
-   `StepFixed` receives `ReadOnlySpan<WallHitInput>` which may contain `0..N` hits on the same
-   tick. Process every hit in order deterministically.
+   - **ZERO non-wall player controls:** Never read keyboard keys, gamepads, mouse hover,
+     drag states, double-taps, or hold-to-charge timers for player mechanics or menus.
+     Keyboard/mouse exist strictly for adult staff (`SensorHub` `ESC` overlay) or dev Mouse
+     Test mode.
+3. **Iterate the Entire `input.Hits` Span Every Tick (Multi-Child Simultaneous Throws):**
+   - **1–4+ (up to 6) kids** regularly throw soft balls at the same wall simultaneously;
+     `StepFixed` receives `ReadOnlySpan<WallHitInput>` containing `0..N` hits on the same
+     tick. **ALWAYS process EVERY `WallHitInput` in `input.Hits` in deterministic order —
+     NEVER `break` after the first hit!** Design targets and game rules so multiple kids
+     throwing concurrently all score and get instant feedback without fighting over a single
+     cursor or single controllable avatar.
 4. **Canonical 720p Ortho Coordinate Mapping:** Use
    `WallCalibration.WallToCanvas(u, v, aspect, out canvasX, out canvasY)`:
    - `uiW = 720f * aspect` (`aspect = viewportWidth / viewportHeight`, 1280 at 16:9, 1080 at 3:2)
@@ -401,16 +507,17 @@ atomic `.tmp` WriteThrough -> `File.Replace` + `.bak` fallback):
      virtual `1280 x 720` mapped linearly from `(u, v)`) so `SimTests` runs identically
      regardless of monitor resolution! In `View`, project via `WallToCanvas` so `16:9`, `16:10`,
      and `3:2` projectors never stretch or misalign hitboxes with rendered visuals.
-5. **Wall-Hit UI Button Gotcha (`UiSystem`):** Bring Engine's `UiSystem.BeginFrame` reads
-   `MouseX`/`MouseY`/`IsMouseDown(0)` + Keyboard/Gamepad — it does **NOT** natively read
-   `WallHitInput` or `InputState.Touches`. Therefore, for in-game interactive buttons (Start,
-   Mode Select, Kindergarten Toggle, Play Again):
-   - **Preferred:** Hit-test `WallHitInput (u, v)` directly against generous normalized button
-     rects in `src/Simulation/`! That makes every menu transition 100% deterministic,
-     ball-throwable, Mouse-Test clickable, and verifiable in `SimTests` and
-     `playtest/round.json`.
-   - Use `assets/ui/*.ui.json` + `UiSystem` for clean visual layout & HUD rendering matching
-     those exact rects.
+5. **Wall-Hit UI & Flow Rule (`UiSystem` Gotcha):** Bring Engine's `UiSystem.BeginFrame`
+   reads `MouseX`/`MouseY`/`IsMouseDown(0)` + Keyboard/Gamepad — it does **NOT** natively
+   read `WallHitInput` or `InputState.Touches`. Therefore, for **EVERY** in-game interactive
+   control (Start, Mode/Difficulty Select, Kindergarten Toggle, Power-ups, Play Again):
+   - **Mandatory:** Hit-test `WallHitInput (u, v)` directly against huge, generously spaced
+     normalized button rects in `src/Simulation/` positioned inside child-height reach
+     (`v ∈ [0.25, 0.92]`)! That makes every menu and flow transition 100% deterministic,
+     throw-playable by children (zero hover/keyboard/cursor needed), Mouse-Test clickable,
+     and verifiable in `SimTests` and `playtest/round.json`.
+   - Use `assets/ui/*.ui.json` + `UiSystem` strictly for crisp visual layout, icons, and HUD
+     rendering matching those exact rects — zero hover-only states and zero reading walls!
 
 ---
 
@@ -426,49 +533,73 @@ Every sensor game targets a real physical classroom / activity-center installati
   **`1.8–2.5 m`** throw line (kids stay out of projector beam -> zero shadows and zero LiDAR
   body occlusion).
 
-Design every game around these binding physical constraints:
+Design every game around these binding child-and-wall physical constraints (Design Checklist):
 
-1. **Generous Hitboxes (`>= 14–20 cm` physical diameter):**
-   - A `16 cm` target on a `3.0m x 2.0m` wall is `~0.053` of wall width (`~0.08` of wall
-     height). Never create targets or buttons smaller than `~0.06` width x `~0.09` height
-     (`>= 75 x 65` virtual 720p units), and make interactive buttons huge (`>= 180 x 90`
-     virtual units, `>= 35 cm` wide on the wall) with clear spacing (`>= 20 cm` apart) so
-     adjacent options are never accidentally triggered by one throw or swallowed by the
-     `220 mm` debounce radius.
-   - Make hitboxes slightly forgiving (`+15–25%` radius padding beyond the visual silhouette).
-2. **High-Contrast Projected Readability:**
+1. **Big, Bold Targets & Ball Flight-Time Forgiveness (`>= 18–26 cm` physical diameter):**
+   - Account for **`~0.2–0.5 s`** soft-ball flight time and child throw accuracy!
+   - An `18–26 cm` target on a `3.0m x 2.0m` wall is `~0.06–0.087` of wall width
+     (`~0.09–0.13` of wall height, i.e., `>= 80–110` virtual 720p units). Never create
+     interactive targets smaller than `>= 18 cm` physical diameter, and make Start / Mode /
+     Play Again wall targets huge (`>= 35–45 cm` wide, `>= 200 x 100` virtual units) with
+     clear spacing (`>= 20 cm` apart) so adjacent choices are never accidentally hit by one
+     throw or merged by the `220 mm` debounce radius.
+   - Keep moving target speeds and reaction windows generous enough for children to lead a
+     `0.2–0.5 s` ball throw comfortably, and add forgiving hitbox padding (`+15–25%` radius
+     beyond the visual silhouette).
+2. **High-Contrast Projected Readability & Visual-First Clarity (Zero Reading Walls):**
    - Ceiling projectors in lit rooms wash out subtle dark-on-dark palettes. Use vibrant,
-     high-contrast foreground silhouettes with thick crisp outlines or rim contrast against
-     clean, uncluttered mid/dark or bright-sky backgrounds.
-   - Keep HUD fonts large and legible from `3+ m` away (minimum `28–42 pt` virtual 720p for
-     scores/timers, `48–72 pt` for titles/round results), strictly static (`TextAnimFlags.None`).
-3. **Instantaneous Impact-Point Confirmation (< 16 ms):**
-   - Every `WallHitInput` — **including misses!** — MUST trigger immediate visual + audio
-     feedback centered at exact `(canvasX, canvasY)`: a crisp expanding impact ring / splash /
-     spark burst on hit, and a subtle muted puff/ring + soft thud on miss. Kids throwing soft
-     balls need instant proof that the wall felt their shot.
-4. **Fast, Energetic Classroom Rounds (45–90 seconds):**
-   - School classes have 20–30 students rotating through. Default rounds to `45–90 s` with
-     escalating tension in the final 10 seconds, clear celebration on round end, and a huge
-     lower-wall **"PLAY AGAIN"** target so the next group starts with one throw (no keyboard
-     operator needed).
-   - Design naturally for **multi-player simultaneous throws** (Co-op 2–6 kids, 1v1/2v2/3v3
-     split-wall zones, or two-lane Relay Race) where `N` balls hitting different targets on the
-     same frame all register cleanly.
-5. **Kindergarten / Lower-75% Accessibility:**
-   - Keep all required menu buttons and primary gameplay targets reachable in the **lower 75%
-     of the wall (`v ∈ [0.25, 0.94]`)**, or offer a prominent wall-hittable **Kindergarten /
-     Easy Mode** toggle that scales target hitboxes up (`+25%`) and restricts spawns to
-     `v ∈ [0.30, 0.92]` (ages 4–6 throwing from `~1 m` closer).
-   - Reserve the upper 20–25% (`v < 0.22`) for scoreboards, timers, sky/spectacle, and bonus
-     high-skill targets — never trap required buttons at the very top edge.
-6. **Zero Hover, Zero Drag, Zero Cursor, Zero Keyboard-Only Gameplay:**
-   - Soft balls produce discrete point impacts (`WallHitInput`), NOT continuous mouse hover or
-     drag trails. Never require hover tooltips, press-and-hold charging, right-click, keyboard
-     movement, or a visible OS cursor (`SensorHub` hides the OS cursor during play via
+     high-contrast foreground silhouettes with thick crisp outlines or rim contrast readable
+     from **`2–3 meters`** away against clean, uncluttered backgrounds.
+   - **Zero reading walls:** Young children may not read text — communicate rules, target
+     affordances, and progress through unmistakable visual cues, bold icons, expressive
+     animated targets, and color/shape signifiers instead of text tutorials or punishing
+     fail states.
+   - Keep HUD fonts large and legible from `2–3+ m` away (minimum `28–42 pt` virtual 720p for
+     scores/timers, `48–72 pt` for titles/round results), strictly static
+     (`TextAnimFlags.None`).
+3. **Immediate Impact-Point Gratification (< 16 ms) on EVERY Throw (Hits AND Misses):**
+   - **EVERY** `WallHitInput (u, v)` — **including misses!** — MUST trigger immediate visual
+     + audio response right at exact `(canvasX, canvasY)`: a juicy burst/pop/physics impulse
+     + celebratory SFX on hit, and a friendly ripple/spark + soft thud on miss so children
+     immediately feel the wall reacting to every ball!
+4. **Multi-Child Simultaneous Throws (`1–4+` Kids) & Joyful Arcade Classroom Pacing (45–90 s):**
+   - Multiple children regularly throw at the same wall together. ALWAYS process **EVERY**
+     `WallHitInput` in `input.Hits` every tick (**never `break` after the first hit**), design
+     mechanics that thrive with **1–4+ kids throwing simultaneously** (Co-op, 1v1/2v2/3v3
+     split-wall zones, or two-lane Relay Race), and avoid single-cursor or single-avatar
+     bottlenecks.
+   - School classes have 20–30 students rotating through. Default rounds to joyful, forgiving
+     `45–90 s` arcade loops with escalating excitement in the final 10 seconds, clear
+     celebration on round end (no harsh "Game Over" dead-ends), and a giant lower-wall
+     **"PLAY AGAIN"** throw target so the next group starts with one throw (zero staff
+     keyboard needed).
+5. **Child-Height Reach & Kindergarten Ergonomics (`v ∈ [0.25, 0.92]`):**
+   - Keep all mandatory menu/Start/Replay buttons and core gameplay targets easily reachable
+     by small children (**`v ∈ [0.25, 0.92]`** in `KindergartenMode`, avoiding top-edge-only
+     mandatory targets that young children cannot throw high enough to hit!).
+   - Honor `input.RuntimeFlags.IsKindergartenMode` (and optionally offer a giant wall-hittable
+     Kindergarten toggle) by scaling target hitboxes up (`+25%`) and restricting ALL
+     interactive spawns strictly to `v ∈ [0.25, 0.92]` (ages 4–6 throwing from `~1 m` closer).
+   - Reserve the upper strip (`v < 0.22`) strictly for scoreboards, timers, sky/spectacle,
+     and optional high-skill bonus targets — never trap required buttons or mandatory goals
+     at the top edge.
+6. **Wall-Hit / Soft-Ball-Throw-ONLY Controls (ZERO Keyboard / Gamepad / Hover / Drag / Hold-to-Charge):**
+   - Soft balls produce discrete point impacts (`WallHitInput (u, v)`), NOT continuous mouse
+     hover or drag trails. **Every player interaction** (starting, choosing modes/difficulty,
+     core mechanics, power-ups, and "Play Again") MUST work 100% by throwing soft balls at
+     large on-wall targets.
+   - **NEVER** require hover tooltips, continuous cursor tracking, drag gestures, double-taps,
+     press-and-hold charging, right-click, keyboard/gamepad movement, or a visible OS cursor
+     (`SensorHub` hides the OS cursor during play via
      `PlatformSystem.SetCursorVisible(ref window, false)` and never calls `SetMouseLock`).
-   - Keyboard/gamepad bindings (`Space`/`Enter`/`GamepadButton.South` for optional quick
-     restart or debug testing) are fine as convenience shortcuts, never as required controls.
+   - Keyboard and mouse are **strictly for adult staff** via `SensorHub`'s `ESC` overlay or
+     dev Mouse Test mode (never required for players).
+7. **Ball-Throw-Native Genre Fit (BUILD vs. FORBID):**
+   - **Prefer throw-native mechanics:** popping, splashing, feeding, defending, sorting,
+     painting, catching, knocking, rhythm-impact targets, physics bowling, piñata smashing,
+     breakout, whack-a-mole, monster-feed, color-splash, and physics castle-bashing.
+   - **FORBID** shoehorning twin-stick shooters, platformers requiring directional d-pads,
+     drag-and-drop mouse puzzles, or hover-heavy menus onto the projected wall.
 
 ---
 
@@ -563,13 +694,20 @@ from a real school wall can be reproduced locally in milliseconds without a phys
      - Last `N` (e.g. 8–16) `WallHitInput` entries from a fixed unmanaged ring buffer
        (`WallHitBuffer`, storing `tick, u, v, source`)
    - When a teacher or technician clicks **Send Feedback** in `SensorHub`, the Hub attaches
-     this `WriteDiagnostics` output alongside recent `LogSystem` lines to the Feedback ID so
-     the exact failing throw sequence can be replayed in `playtest/round.json`!
-4. **Selective High-Signal `LogSystem` Logging:**
+     the active game's `WriteDiagnostics()` snapshot **plus the full current-session
+     `engine.log` (up to 512 KB)** as a downloadable file attachment on feedback emails (and
+     extracts recent `[ERROR]`/`[WARN]` lines inline), so the exact failing throw sequence
+     and session logs can be inspected and replayed in `playtest/round.json`!
+4. **Selective High-Signal `LogSystem` Logging (Attached to Venue Feedback Emails):**
    - Use `host.LogInfo` / `host.LogWarn` / `host.LogError` (wrapping `host.Log`) on lifecycle
-     transitions: plugin `Initialize`, asset bundle load, round start (including RNG seed &
-     mode), round end (final score), mode change, asset/config fallbacks, and `Shutdown`.
-   - NEVER spam `LogSystem.Info` inside `StepFixed` or on every frame/wall hit.
+     transitions and anomalies: plugin `Initialize`, asset bundle load, round start
+     (including RNG seed & mode), round end (final score), mode change, asset/config
+     fallbacks, recoverable errors, and `Shutdown`.
+   - Because `SensorHub` attaches the full current-session `engine.log` (up to 512 KB) as a
+     downloadable file attachment alongside `WriteDiagnostics()` on feedback emails, clean,
+     informative `LogSystem` lifecycle and error logging directly helps debug real venue bugs!
+   - NEVER spam `LogSystem.Info` inside `StepFixed` or on every frame/wall hit (keep the
+     512 KB session log high-signal and easy to read).
 5. **Deterministic `playtest/round.json` (`SensorHub --headless --playtest-game games/<slug>`):**
    - Uses `SensorGame.Sdk.Debug.PlaytestScriptData` / `PlaytestScriptSystem` schema (`gameId`,
      `seed`, `steps[]`) supporting `wait_ticks` (alias `step`), `wall_hit` (`u`, `v`,
@@ -753,9 +891,10 @@ projected classroom wall:
 
 - **Nothing pops in or out:** Spawning targets, breaking props, collected bonuses, and ending
   rounds transition smoothly over `0.12–0.35 s` without freezing player input.
-- **Immediate impact-point response:** Every `WallHitInput` spawns an instant local ripple /
-  flash / puff at `(canvasX, canvasY)` (distinct visual/audio cues for hit vs. miss vs.
-  hazard).
+- **Immediate impact-point gratification:** Every `WallHitInput (u, v)` spawns an instant
+  local response right at `(canvasX, canvasY)` — juicy burst/pop/physics impulse on hit, AND
+  a friendly ripple/spark + soft thud on miss so children feel the wall react to every ball
+  (distinct visual/audio cues for hit vs. miss vs. hazard).
 - **Smooth, restrained, event-proportional channels:**
   - *Motion:* Smooth `TweenSystem` curves (`EaseType.OutCubic`, `EaseType.InOutSine`,
     `EaseType.OutQuad`) and clean scale/recoil punches (`1.06x–1.18x`) over chaotic elastic
@@ -918,22 +1057,23 @@ The single git repository is `D:\personal\games\sensor-games`. NEVER run `git in
 | Creating a standalone `.exe` under `bring-games\` or running `git init` inside `games/<slug>/` | Always scaffold inside `D:\personal\games\sensor-games\games\<slug>\` from `template/sensor-game-template/` and commit in the root repo |
 | Forgetting `<Private>false</Private>` on `BringEngine` / `SensorGame.Sdk` in `<GameName>.csproj` | Keep `<Private>false</Private>` so the plugin DLL is tiny (~50–500 KB) and shares host types cleanly inside `SensorHub`'s `AssemblyLoadContext` |
 | Opening a COM port (`SerialPort`) or reading `lidar_calibration.json` inside a game plugin | `SensorHub` exclusively owns RPLIDAR & WallPulse calibration; consume `WallHitInput` in `StepFixed` only |
-| Assuming only 1 `WallHitInput` occurs per tick | Iterate the entire `ReadOnlySpan<WallHitInput>` every `StepFixed` tick so 2–6 simultaneous ball throws all register |
-| Tiny targets, hover states, drag gestures, or keyboard-only controls | Design for 8–10 cm sponge balls thrown from 2m: hitboxes `>= 14–20 cm` physical diameter, discrete point impacts only, lower-75% reachable buttons, zero cursor reliance |
-| Relying on `UiSystem` directly to receive `WallHitInput` clicks | `UiSystem.BeginFrame` reads Mouse/Keyboard/Gamepad only; hit-test `WallHitInput (u, v)` directly in `Simulation/` against matching button rects |
-| Placing interactive buttons in the top 20% of the wall or behind Hub/`ProfilerOverlay` corners | Keep required buttons & primary targets in `v ∈ [0.25, 0.94]` and leave `TopLeft` Hub button & `TopRight` `ProfilerOverlay` (`480 x 236`) clear |
+| Assuming only 1 `WallHitInput` occurs per tick, `break`ing after the first hit, or building a single-cursor/single-avatar bottleneck | Iterate **EVERY** `WallHitInput` in `input.Hits` every `StepFixed` tick (never `break` on the first hit!) and design mechanics that thrive with 1–4+ children throwing simultaneously |
+| Tiny targets, hover states, drag gestures, double-taps, hold-to-charge, or keyboard/gamepad controls for players | Design for children throwing 8–10 cm sponge balls (`~0.2–0.5 s` flight time): big bold hitboxes `>= 18–26 cm` physical diameter, discrete `WallHitInput (u, v)` impacts ONLY across every menu & mechanic, visual-first zero reading walls, zero cursor reliance |
+| Shoehorning twin-stick shooters, d-pad platformers, or drag-and-drop mouse puzzles onto the wall | Build ball-throw-native mechanics only (popping, splashing, feeding, defending, sorting, painting, catching, knocking, rhythm-impact, bowling, piñata, breakout, whack-a-mole, monster-feed, color-splash) |
+| Relying on `UiSystem` directly to receive `WallHitInput` clicks | `UiSystem.BeginFrame` reads Mouse/Keyboard/Gamepad only; hit-test `WallHitInput (u, v)` directly in `Simulation/` against huge, generously spaced button rects |
+| Placing interactive buttons or mandatory targets in the top 20% of the wall, behind Hub/`ProfilerOverlay` corners, or hiding rules in text tutorials | Keep required buttons & primary targets inside child-height reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), leave `TopLeft` Hub button & `TopRight` `ProfilerOverlay` (`480 x 236`) clear, and communicate rules visually with zero reading walls |
 | Rendering game UI/sprites on `LayerMask = 1u << 29` or `1u << 30`, or `DepthOrder >= 110` | Keep Game 2D/HUD strictly on `DepthOrder = 100, LayerMask = 1u << 31`; `110 / 1u<<29` is reserved for `SensorHub` overlay and `1000 / 1u<<30` for `ProfilerOverlay` |
 | Advancing round timers or scoring hits while `input.RuntimeFlags.IsOverlayOpen` is true | Freeze simulation stepping and ignore `input.Hits` whenever `input.RuntimeFlags.IsOverlayOpen` is true (and check `host.RuntimeFlags` in `ViewSync`/`ExtractRender`) |
 | Duplicating cursor toggle, display picker, LiDAR calibration, or Send Feedback UI inside a game | Never duplicate Hub features; rely on `SensorHub`'s permanent overlay and honor `host.RuntimeFlags` |
 | Leaking `AudioSystem` clips/voices or custom `ShaderHandle`s on game exit | Explicitly stop/unload every game-owned audio clip/voice/stream and custom shader in `Shutdown(in SensorGameHostContext)` and verify 0-byte native leak delta across Hub switches |
-| Skipping `WriteDiagnostics` or allocating GC strings inside it | Implement zero-GC `WriteDiagnostics(Span<char>)` with game id/version, seed, tick, mode/phase, score, entity counts, and recent `WallHitInput`s (no PII!) |
+| Skipping `WriteDiagnostics`, allocating GC strings inside it, or spamming/neglecting `LogSystem` | Implement zero-GC `WriteDiagnostics(Span<char>)` + clean high-signal `LogSystem` lifecycle/error logs (no PII, no per-tick spam) — `SensorHub` attaches `WriteDiagnostics()` **plus the full current-session `engine.log` (up to 512 KB)** as a downloadable email attachment on Send Feedback! |
 | Putting any personal email address or secret into game files, docs, or diagnostics | Strictly forbidden; use generic non-PII labels only |
 | Writing Bring Engine or `SensorGame.Sdk` APIs from memory | Grep `$sdk/src/BringEngine/`, `$sdk/docs/agents/`, and `sdk/SensorGame.Sdk/` first |
 | Using classes, `virtual`, interfaces, LINQ, or `$"..."` string interpolation in hot loops | Keep `ISensorGamePlugin` as the thin cold boundary only; use unmanaged structs, `static unsafe` systems, `stackalloc char[]` + `Span<char>.TryWrite`, and 0 GC in `StepFixed`/`ViewSync` |
 | Calling SDL3/GPU APIs from `StepFixed`/`ViewSync`/`ExtractRender` or `AssetSystem.Find*` per frame | Keep SDL3/GPU on Main Thread; resolve all asset handles once in `Initialize`/`OnLoad` and cache in `GameViewState` |
 | Putting gameplay rules in `src/View/` or using `Random.Shared`/`DateTime.Now`/`MathF` in sim | Keep all rules in `src/Simulation/` with `Fix32`/`DetMath`/`DetRng`, verified by `tests/SimTests/SimTests.csproj` |
 | Animating HUD/menu/world text or shaking the projected wall on every ball hit | Keep text strictly static (`TextAnimFlags.None`) unless requested; keep camera trauma rare and subtle (`0.10f–0.20f` on major impacts only) |
-| Missing impact feedback on misses | Always spawn an instant visual/audio micro-confirmation at `(canvasX, canvasY)` even on missed throws |
+| Missing impact feedback on misses | Always spawn an instant visual/audio friendly ripple/spark + soft thud right at `(canvasX, canvasY)` on missed throws so children feel the wall react to every ball |
 | Shipping loose `.png`/`.jpg`/`.bmp`/`.tga` files inside `assets/` or `dist/games/<slug>-v<ver>.zip` | Keep source media in `raw_assets/<bundle>/` (and catalog thumbnail at `games/<slug>/thumbnail.png` or `raw_assets/meta/`), pack with `BringPacker` into `bundles/<bundle>.bpack`, and verify via `export_game.ps1` (`--verify-no-loose-textures`) |
 | Hardcoding static scenes/UI in C# or leaving `.blevel.json` `"objects"` flat | Author `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json` under `assets/` (adding optional `<GameName>.bproj` if editing in `BringEditor`), and group scene `"objects"` under identity `"kind": "Empty"` parents via `"parentIndex"` |
 | Skipping `export_game.ps1`, windowed `SensorHub --playtest-game`, or screenshot inspection | Always run the full Final Gate yourself, open every screenshot, and verify `DRAWS`/`SETPASS`, 0 leaks, and `catalog/manifest.json` before reporting done |

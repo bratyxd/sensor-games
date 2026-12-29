@@ -38,6 +38,10 @@ export interface Env {
    * Optional positive integer string overriding rate-limit window in seconds (default: 600).
    */
   RATE_LIMIT_WINDOW_SECONDS?: string;
+  /**
+   * Optional positive integer string overriding D1 feedback retention window in days (default: 30).
+   */
+  RETENTION_DAYS?: string;
 }
 
 export interface ValidatedFeedbackInput {
@@ -47,11 +51,17 @@ export interface ValidatedFeedbackInput {
   gameVersion: string | null;
   hubVersion: string | null;
   diagnostics: string | null;
+  logText: string | null;
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+export interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 export interface HandlerDependencies {
   fetchFn?: FetchLike;
   now?: () => number;
+  ctx?: ExecutionContextLike;
 }

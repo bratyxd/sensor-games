@@ -208,8 +208,8 @@ public static unsafe class Program
         NativeMemoryTracker.ResetStatsForTest();
         int exitCode = 0;
 
-        string logsDir = Path.Combine(dataDir, "Logs");
-        string logFilePath = Path.Combine(logsDir, "engine.log");
+        string logsDir = HubStateStorage.GetLogsDir(dataDir);
+        string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
         var engAlloc = EngineAllocators.Create(
             persistentBytes: 16 * 1024 * 1024,
@@ -319,7 +319,7 @@ public static unsafe class Program
             }
             else
             {
-                Console.WriteLine($"[SensorHub v{HubVersion.Current} Headless] Startup check {startupReport.ElapsedMs:F3} ms, games={hubState.Games.Count}, calibration={(hub.HasCalibrationFile ? "LOADED" : "DEFAULT")}");
+                Console.WriteLine($"[SensorHub v{HubVersion.Current} Headless] Startup check {startupReport.ElapsedMs:F3} ms, games={hubState.Games.Count}, prunedLogs={startupReport.PrunedLogFiles}, calibration={(hub.HasCalibrationFile ? "LOADED" : "DEFAULT")}");
             }
         }
         finally
@@ -374,8 +374,8 @@ public static unsafe class Program
         NativeMemoryTracker.ResetStatsForTest();
 
         int failures = 0;
-        string logsDir = Path.Combine(dataDir, "Logs");
-        string logFilePath = Path.Combine(logsDir, "engine.log");
+        string logsDir = HubStateStorage.GetLogsDir(dataDir);
+        string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
         var engAlloc = EngineAllocators.Create(
             persistentBytes: 32 * 1024 * 1024,
@@ -839,8 +839,8 @@ public static unsafe class Program
         NativeMemoryTracker.ResetStatsForTest();
         int exitCode = 0;
 
-        string logsDir = Path.Combine(dataDir, "Logs");
-        string logFilePath = Path.Combine(logsDir, "engine.log");
+        string logsDir = HubStateStorage.GetLogsDir(dataDir);
+        string logFilePath = Path.Combine(logsDir, HubStateStorage.ActiveLogFileName);
 
         var engAlloc = EngineAllocators.Create(
             persistentBytes: 32 * 1024 * 1024,
@@ -859,7 +859,7 @@ public static unsafe class Program
             directoryOverride: logsDir,
             hookExceptions: true);
 
-        LogSystem.Info(log, $"SensorHub v{HubVersion.Current} starting (startupCheck={startupReport.ElapsedMs:F2}ms, games={hubState.Games.Count}, recoveredCrash={startupReport.RecoveredFromCrash})");
+        LogSystem.Info(log, $"SensorHub v{HubVersion.Current} starting (startupCheck={startupReport.ElapsedMs:F2}ms, games={hubState.Games.Count}, recoveredCrash={startupReport.RecoveredFromCrash}, prunedLogs={startupReport.PrunedLogFiles})");
 
         bool interactiveRun = opts.MaxFrames <= 0 && !opts.Hidden;
         AudioConfig audioCfg = interactiveRun ? AudioConfig.Default : AudioConfig.Headless;

@@ -29,6 +29,8 @@ public sealed class FeedbackSubmissionRequest
     public string HubVersion { get; init; } = Core.HubVersion.Current;
 
     public string? Diagnostics { get; init; }
+
+    public string? LogText { get; init; }
 }
 
 public sealed class FeedbackSubmitResult
@@ -58,7 +60,10 @@ public sealed class FeedbackClientService : IDisposable
     public const int DescriptionMaxLength = 4000;
     public const int MetaFieldMaxLength = 64;
     public const int DiagnosticsMaxLength = 16000;
-    public const int MaxPayloadUtf8Bytes = 32 * 1024;
+    public const int MaxLogTextLength = 512 * 1024;
+    public const int SessionLogHeadBytes = 32 * 1024;
+    public const int SessionLogTailBytes = 460 * 1024;
+    public const int MaxPayloadUtf8Bytes = 768 * 1024;
     public const int DefaultLogTailLines = 40;
 
     private readonly HttpClient _http;
@@ -76,7 +81,7 @@ public sealed class FeedbackClientService : IDisposable
         {
             _http = new HttpClient
             {
-                Timeout = TimeSpan.FromSeconds(15),
+                Timeout = TimeSpan.FromSeconds(30),
             };
             _http.DefaultRequestHeaders.UserAgent.ParseAdd($"SensorHub/{HubVersion.Current}");
             _ownsHttpClient = true;
@@ -126,8 +131,10 @@ public sealed class FeedbackClientService : IDisposable
     }
 
     /// <summary>
-    /// Builds a strictly non-PII diagnostic snapshot combining Hub version, active game <c>WriteDiagnostics</c>,
-    /// LiDAR &amp; calibration summary, and the last ~40 lines of <c>engine.log</c>.
+    /// Builds a crisp, strictly non-PII diagnostic snapshot combining Hub version, OS, UTC timestamp,
+    /// LiDAR &amp; WallPulse calibration summary, and active game <c>WriteDiagnostics</c> (plus an optional
+    /// log tail only when <paramref name="maxLogLines"/> &gt; 0). Full session logs should be attached via
+    /// <see cref="ReadSessionLogSafe"/> into <see cref="FeedbackSubmissionRequest.LogText"/>.
     /// </summary>
     public static unsafe string BuildDiagnosticsBundle(
         string? activeGameId,
@@ -137,11 +144,11 @@ public sealed class FeedbackClientService : IDisposable
         string? lidarPort,
         in WallCalibration calibration,
         bool bgCaptured,
-        string? logFilePath,
+        string? logFilePath = null,
         LogState* activeLog = null,
-        int maxLogLines = DefaultLogTailLines)
+        int maxLogLines = 0)
     {
-        var sb = new StringBuilder(2048);
+        var sb = new StringBuilder(1024);
         sb.AppendLine($"hub_version={HubVersion.Current}");
         sb.AppendLine($"os={RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})");
         sb.AppendLine($"utc={DateTime.UtcNow:O}");
@@ -166,6 +173,48 @@ public sealed class FeedbackClientService : IDisposable
             sb.AppendLine(gameDiagnostics.Trim());
         }
 
+        if (maxLogLines > 0 && !string.IsNullOrWhiteSpace(logFilePath))
+        {
+            if (activeLog != null)
+            {
+                try
+                {
+                    LogSystem.Flush(activeLog);
+                }
+                catch
+                {
+                }
+            }
+
+            string logTail = ReadLogTailSafe(logFilePath, maxLogLines);
+            if (!string.IsNullOrEmpty(logTail))
+            {
+                sb.AppendLine("--- engine_log_tail ---");
+                sb.AppendLine(logTail);
+            }
+        }
+
+        string result = RedactUserHomePaths(sb.ToString());
+        if (result.Length > DiagnosticsMaxLength)
+        {
+            result = result.Substring(0, DiagnosticsMaxLength);
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Reads the current-session <c>engine.log</c> (up to <paramref name="maxChars"/>, default 512 KB)
+    /// without ever locking the active logger, flushes <paramref name="activeLog"/> first when provided,
+    /// redacts user home directory paths, and when the file exceeds <paramref name="maxChars"/> crops cleanly
+    /// using Head (~32 KB startup/GPU/calibration) + truncation marker + Tail (~460 KB newest lines) aligned
+    /// to newline and UTF-8 boundaries so large logs never cause submission to fail.
+    /// </summary>
+    public static unsafe string ReadSessionLogSafe(
+        string? logFilePath,
+        LogState* activeLog = null,
+        int maxChars = MaxLogTextLength)
+    {
         if (activeLog != null)
         {
             try
@@ -177,20 +226,202 @@ public sealed class FeedbackClientService : IDisposable
             }
         }
 
-        string logTail = ReadLogTailSafe(logFilePath, maxLogLines);
-        if (!string.IsNullOrEmpty(logTail))
+        if (string.IsNullOrWhiteSpace(logFilePath) || maxChars <= 0 || !File.Exists(logFilePath))
         {
-            sb.AppendLine("--- engine_log_tail ---");
-            sb.AppendLine(logTail);
+            return string.Empty;
         }
 
-        string result = RedactUserHomePaths(sb.ToString());
-        if (result.Length > DiagnosticsMaxLength)
+        try
         {
-            result = result.Substring(0, DiagnosticsMaxLength);
+            using var fs = new FileStream(
+                logFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+
+            long fileLength = fs.Length;
+            if (fileLength <= 0)
+            {
+                return string.Empty;
+            }
+
+            if (fileLength <= maxChars)
+            {
+                byte[] buffer = ReadBytesUpTo(fs, (int)fileLength, out int totalRead);
+                if (totalRead <= 0)
+                {
+                    return string.Empty;
+                }
+
+                int startOffset = totalRead >= 3 && buffer[0] == 0xEF && buffer[1] == 0xBB && buffer[2] == 0xBF ? 3 : 0;
+                string decoded = Encoding.UTF8.GetString(buffer, startOffset, totalRead - startOffset);
+                string redacted = RedactUserHomePaths(decoded);
+                return redacted.Length <= maxChars ? redacted : CropHeadAndTailText(redacted, maxChars);
+            }
+
+            // File exceeds maxChars: preserve Head (~32 KB) + truncation marker + Tail (~460 KB),
+            // aligned strictly to newline and UTF-8 codepoint boundaries.
+            if (maxChars < 512)
+            {
+                fs.Seek(-maxChars, SeekOrigin.End);
+                byte[] smallTailBuf = ReadBytesUpTo(fs, maxChars, out int smallRead);
+                if (smallRead <= 0)
+                {
+                    return string.Empty;
+                }
+
+                int smallStart = AlignTailStartByteOffset(smallTailBuf, smallRead);
+                string smallDecoded = RedactUserHomePaths(Encoding.UTF8.GetString(smallTailBuf, smallStart, smallRead - smallStart));
+                return smallDecoded.Length <= maxChars ? smallDecoded : TrimTailToLineBoundary(smallDecoded, maxChars);
+            }
+
+            int headBudget = maxChars >= MaxLogTextLength
+                ? SessionLogHeadBytes
+                : Math.Max(128, maxChars / 16);
+            int tailBudget = maxChars >= MaxLogTextLength
+                ? Math.Min(SessionLogTailBytes, maxChars - headBudget - 128)
+                : Math.Max(128, maxChars - headBudget - 128);
+
+            // 1. Read head from start of file
+            fs.Seek(0, SeekOrigin.Begin);
+            byte[] headBuf = ReadBytesUpTo(fs, headBudget, out int headRead);
+            int headStart = headRead >= 3 && headBuf[0] == 0xEF && headBuf[1] == 0xBB && headBuf[2] == 0xBF ? 3 : 0;
+            int headEnd = AlignHeadEndByteOffset(headBuf, headStart, headRead, out long headConsumedBytes);
+            string headText = headEnd > headStart
+                ? RedactUserHomePaths(Encoding.UTF8.GetString(headBuf, headStart, headEnd - headStart))
+                : string.Empty;
+
+            // 2. Read tail from end of file (guaranteed non-overlapping since fileLength > maxChars > headBudget + tailBudget)
+            long tailSeekOffset = Math.Max(headConsumedBytes, fileLength - tailBudget);
+            int tailToRead = (int)Math.Min(tailBudget, fileLength - tailSeekOffset);
+            fs.Seek(tailSeekOffset, SeekOrigin.Begin);
+            byte[] tailBuf = ReadBytesUpTo(fs, tailToRead, out int tailRead);
+            int tailStart = AlignTailStartByteOffset(tailBuf, tailRead);
+            long tailFirstFileOffset = tailSeekOffset + tailStart;
+            string tailText = tailRead > tailStart
+                ? RedactUserHomePaths(Encoding.UTF8.GetString(tailBuf, tailStart, tailRead - tailStart))
+                : string.Empty;
+
+            long omittedBytes = Math.Max(0L, tailFirstFileOffset - headConsumedBytes);
+            long omittedKb = Math.Max(1L, (long)Math.Round(omittedBytes / 1024.0, MidpointRounding.AwayFromZero));
+            string marker = $"\n... [truncated ~{omittedKb} KB from middle of engine.log] ...\n";
+
+            return CombineHeadAndTailBounded(headText, marker, tailText, maxChars);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    private static byte[] ReadBytesUpTo(FileStream fs, int maxBytes, out int totalRead)
+    {
+        byte[] buffer = new byte[maxBytes];
+        totalRead = 0;
+        while (totalRead < maxBytes)
+        {
+            int n = fs.Read(buffer, totalRead, maxBytes - totalRead);
+            if (n <= 0)
+            {
+                break;
+            }
+
+            totalRead += n;
         }
 
-        return result;
+        return buffer;
+    }
+
+    private static int AlignHeadEndByteOffset(byte[] buffer, int start, int length, out long consumedBytes)
+    {
+        if (length <= start)
+        {
+            consumedBytes = start;
+            return start;
+        }
+
+        // 0x0A ('\n') never appears inside any multi-byte UTF-8 sequence.
+        int lastNewline = Array.LastIndexOf(buffer, (byte)'\n', length - 1, length - start);
+        if (lastNewline >= start)
+        {
+            consumedBytes = lastNewline + 1;
+            int end = lastNewline;
+            if (end > start && buffer[end - 1] == (byte)'\r')
+            {
+                end--;
+            }
+
+            return end;
+        }
+
+        int utf8End = TrimTrailingIncompleteUtf8(buffer, start, length);
+        consumedBytes = utf8End;
+        return utf8End;
+    }
+
+    private static int AlignTailStartByteOffset(byte[] buffer, int length)
+    {
+        if (length <= 0)
+        {
+            return 0;
+        }
+
+        // 0x0A ('\n') never appears inside any multi-byte UTF-8 sequence, so advancing past
+        // the first newline guarantees both a clean line boundary and a valid UTF-8 boundary.
+        int firstNewline = Array.IndexOf(buffer, (byte)'\n', 0, length);
+        if (firstNewline >= 0 && firstNewline + 1 < length)
+        {
+            return firstNewline + 1;
+        }
+
+        int offset = 0;
+        while (offset < length && (buffer[offset] & 0xC0) == 0x80)
+        {
+            offset++;
+        }
+
+        return offset;
+    }
+
+    private static int TrimTrailingIncompleteUtf8(byte[] buffer, int start, int end)
+    {
+        if (end <= start)
+        {
+            return end;
+        }
+
+        if ((buffer[end - 1] & 0x80) == 0)
+        {
+            return end;
+        }
+
+        int leadIdx = end - 1;
+        int minIdx = Math.Max(start, end - 4);
+        while (leadIdx > minIdx && (buffer[leadIdx] & 0xC0) == 0x80)
+        {
+            leadIdx--;
+        }
+
+        byte lead = buffer[leadIdx];
+        int expectedLen;
+        if ((lead & 0xE0) == 0xC0)
+        {
+            expectedLen = 2;
+        }
+        else if ((lead & 0xF0) == 0xE0)
+        {
+            expectedLen = 3;
+        }
+        else if ((lead & 0xF8) == 0xF0)
+        {
+            expectedLen = 4;
+        }
+        else
+        {
+            return leadIdx;
+        }
+
+        return (end - leadIdx) == expectedLen ? end : leadIdx;
     }
 
     public static string ReadLogTailSafe(string? logFilePath, int maxLines = DefaultLogTailLines)
@@ -403,29 +634,64 @@ public sealed class FeedbackClientService : IDisposable
         string? gameId = TrimOptional(request.GameId, MetaFieldMaxLength);
         string? gameVersion = TrimOptional(request.GameVersion, MetaFieldMaxLength);
         string? hubVersion = TrimOptional(request.HubVersion, MetaFieldMaxLength) ?? HubVersion.Current;
-        string? diagnostics = request.Diagnostics != null
+        string? diagnostics = !string.IsNullOrEmpty(request.Diagnostics)
             ? Truncate(SanitizeMultiLine(request.Diagnostics), DiagnosticsMaxLength)
             : null;
+        if (string.IsNullOrEmpty(diagnostics))
+        {
+            diagnostics = null;
+        }
 
-        byte[] encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics);
+        string? logText = !string.IsNullOrEmpty(request.LogText)
+            ? CropHeadAndTailText(SanitizeMultiLine(request.LogText), MaxLogTextLength)
+            : null;
+        if (string.IsNullOrEmpty(logText))
+        {
+            logText = null;
+        }
+
+        byte[] encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics, logText);
         if (encoded.Length <= MaxPayloadUtf8Bytes)
         {
             return encoded;
         }
 
-        // Trim diagnostics proportionally so total body strictly obeys the 32 KB streaming cap
-        if (!string.IsNullOrEmpty(diagnostics))
+        // Automatically shrink logText proportionally (e.g. under heavy JSON escaping) so the serialized
+        // UTF-8 JSON body strictly obeys the 768 KB streaming cap and never fails with HTTP 413.
+        while (encoded.Length > MaxPayloadUtf8Bytes && !string.IsNullOrEmpty(logText))
+        {
+            if (logText.Length <= 256)
+            {
+                logText = null;
+            }
+            else
+            {
+                int targetPayloadBytes = Math.Max(4096, MaxPayloadUtf8Bytes - 4096);
+                double scale = Math.Clamp((double)targetPayloadBytes / encoded.Length, 0.1, 0.92);
+                int nextLen = Math.Min(logText.Length - 256, (int)(logText.Length * scale));
+                logText = nextLen >= 256 ? CropHeadAndTailText(logText, nextLen) : null;
+                if (string.IsNullOrEmpty(logText))
+                {
+                    logText = null;
+                }
+            }
+
+            encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics, logText);
+        }
+
+        // Trim diagnostics proportionally only if total body still exceeds the 768 KB streaming cap
+        if (encoded.Length > MaxPayloadUtf8Bytes && !string.IsNullOrEmpty(diagnostics))
         {
             int excess = encoded.Length - MaxPayloadUtf8Bytes + 256;
             int keepLen = Math.Max(0, diagnostics.Length - excess);
             diagnostics = keepLen > 0 ? diagnostics.Substring(0, keepLen) : null;
-            encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics);
+            encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics, logText);
         }
 
         while (encoded.Length > MaxPayloadUtf8Bytes && !string.IsNullOrEmpty(diagnostics))
         {
             diagnostics = diagnostics.Length > 512 ? diagnostics.Substring(0, diagnostics.Length / 2) : null;
-            encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics);
+            encoded = WritePayloadJson(title, description, gameId, gameVersion, hubVersion, diagnostics, logText);
         }
 
         return encoded;
@@ -437,9 +703,16 @@ public sealed class FeedbackClientService : IDisposable
         string? gameId,
         string? gameVersion,
         string? hubVersion,
-        string? diagnostics)
+        string? diagnostics,
+        string? logText)
     {
-        var buffer = new ArrayBufferWriter<byte>(1024);
+        int estimatedCapacity = 1024 + (diagnostics?.Length ?? 0) + (logText?.Length ?? 0);
+        if (logText != null)
+        {
+            estimatedCapacity += Math.Min(logText.Length / 8, 64 * 1024);
+        }
+
+        var buffer = new ArrayBufferWriter<byte>(Math.Min(estimatedCapacity, MaxPayloadUtf8Bytes + 16384));
         using (var w = new Utf8JsonWriter(buffer))
         {
             w.WriteStartObject();
@@ -463,6 +736,11 @@ public sealed class FeedbackClientService : IDisposable
             if (!string.IsNullOrEmpty(diagnostics))
             {
                 w.WriteString("diagnostics"u8, diagnostics);
+            }
+
+            if (!string.IsNullOrEmpty(logText))
+            {
+                w.WriteString("logText"u8, logText);
             }
 
             w.WriteEndObject();
@@ -599,9 +877,150 @@ public sealed class FeedbackClientService : IDisposable
         if (!string.IsNullOrWhiteSpace(userProfile))
         {
             text = text.Replace(userProfile, "<USER_HOME>", StringComparison.OrdinalIgnoreCase);
+            string forwardSlashProfile = userProfile.Replace('\\', '/');
+            if (!string.Equals(forwardSlashProfile, userProfile, StringComparison.Ordinal))
+            {
+                text = text.Replace(forwardSlashProfile, "<USER_HOME>", StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         return text;
+    }
+
+    private static string CropHeadAndTailText(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || maxChars <= 0)
+        {
+            return string.Empty;
+        }
+
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        if (maxChars < 512)
+        {
+            return TrimTailToLineBoundary(text, maxChars);
+        }
+
+        int headBudget = maxChars >= MaxLogTextLength
+            ? SessionLogHeadBytes
+            : Math.Max(128, maxChars / 16);
+        int tailBudget = maxChars >= MaxLogTextLength
+            ? Math.Min(SessionLogTailBytes, maxChars - headBudget - 128)
+            : Math.Max(128, maxChars - headBudget - 128);
+
+        string head = TrimHeadToLineBoundary(text, headBudget);
+        string tail = TrimTailToLineBoundary(text, tailBudget);
+
+        int omittedChars = Math.Max(1, text.Length - head.Length - tail.Length);
+        int omittedKb = Math.Max(1, (int)Math.Round(omittedChars / 1024.0, MidpointRounding.AwayFromZero));
+        string marker = $"\n... [truncated ~{omittedKb} KB from middle of engine.log] ...\n";
+
+        return CombineHeadAndTailBounded(head, marker, tail, maxChars);
+    }
+
+    private static string CombineHeadAndTailBounded(string head, string marker, string tail, int maxChars)
+    {
+        if (string.IsNullOrEmpty(head))
+        {
+            return tail.Length <= maxChars ? tail : TrimTailToLineBoundary(tail, maxChars);
+        }
+
+        if (string.IsNullOrEmpty(tail))
+        {
+            return head.Length <= maxChars ? head : TrimHeadToLineBoundary(head, maxChars);
+        }
+
+        if (head.Length + marker.Length + tail.Length <= maxChars)
+        {
+            return string.Concat(head, marker, tail);
+        }
+
+        int remainingAfterMarker = maxChars - marker.Length;
+        if (remainingAfterMarker <= 0)
+        {
+            return TrimTailToLineBoundary(tail, maxChars);
+        }
+
+        int maxHead = Math.Max(0, Math.Min(head.Length, remainingAfterMarker / 8));
+        if (head.Length > maxHead)
+        {
+            head = TrimHeadToLineBoundary(head, maxHead);
+        }
+
+        int maxTail = Math.Max(0, remainingAfterMarker - head.Length);
+        if (tail.Length > maxTail)
+        {
+            tail = TrimTailToLineBoundary(tail, maxTail);
+        }
+
+        string combined = string.IsNullOrEmpty(head)
+            ? tail
+            : (string.IsNullOrEmpty(tail) ? head : string.Concat(head, marker, tail));
+
+        return combined.Length <= maxChars ? combined : combined.Substring(combined.Length - maxChars);
+    }
+
+    private static string TrimHeadToLineBoundary(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || maxChars <= 0)
+        {
+            return string.Empty;
+        }
+
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        int nl = text.LastIndexOf('\n', maxChars - 1);
+        if (nl > 0)
+        {
+            int end = nl;
+            if (end > 0 && text[end - 1] == '\r')
+            {
+                end--;
+            }
+
+            return text.Substring(0, end);
+        }
+
+        int cut = maxChars;
+        if (cut > 0 && char.IsHighSurrogate(text[cut - 1]))
+        {
+            cut--;
+        }
+
+        return text.Substring(0, cut);
+    }
+
+    private static string TrimTailToLineBoundary(string text, int maxChars)
+    {
+        if (string.IsNullOrEmpty(text) || maxChars <= 0)
+        {
+            return string.Empty;
+        }
+
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        int start = text.Length - maxChars;
+        int nl = text.IndexOf('\n', start);
+        if (nl >= 0 && nl + 1 < text.Length)
+        {
+            return text.Substring(nl + 1);
+        }
+
+        if (char.IsLowSurrogate(text[start]) && start + 1 < text.Length)
+        {
+            start++;
+        }
+
+        return text.Substring(start);
     }
 
     private static string SanitizeSingleLine(string? value)

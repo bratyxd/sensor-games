@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using SensorGame.Sdk.Contracts;
@@ -208,6 +209,94 @@ public sealed class FastStartupCheckTests : IDisposable
         HubSettings fromBak = HubSettingsStorage.LoadOrDefault(dataDir);
         Assert.Equal(1, fromBak.DisplayIndex);
         Assert.Equal(0.42f, fromBak.MasterVolume, precision: 3);
+    }
+
+    [Fact]
+    public void PruneOldLogFiles_DeletesExpiredRotatedLogs_KeepsRecentAndActiveEngineLog_AndRunsUnder10Ms()
+    {
+        // Warmup JIT once so timing measures steady-state pruning speed
+        string warmupLogs = Path.Combine(_tempRoot, "warmup_logs");
+        Directory.CreateDirectory(warmupLogs);
+        _ = HubStateStorage.PruneOldLogFiles(warmupLogs);
+
+        string dataDir = Path.Combine(_tempRoot, "log_retention");
+        string logsDir = HubStateStorage.GetLogsDir(dataDir);
+        string nestedDir = Path.Combine(logsDir, "archive");
+        Directory.CreateDirectory(nestedDir);
+
+        DateTime fixedNowUtc = new(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
+
+        string expiredDatedLog = Path.Combine(logsDir, "engine.2026-10-01.log");
+        string expiredRotatedLog = Path.Combine(logsDir, "engine.log.2026-09-15");
+        string expiredTxtLog = Path.Combine(logsDir, "crash-dump.txt");
+        string recentLog = Path.Combine(logsDir, "engine.2026-10-17.log");
+        string activeEngineLog = Path.Combine(logsDir, "engine.log");
+        string nonLogFile = Path.Combine(logsDir, "keep-me.json");
+        string nestedExpiredLog = Path.Combine(nestedDir, "engine.2026-09-01.log");
+
+        File.WriteAllText(expiredDatedLog, "old dated log");
+        File.WriteAllText(expiredRotatedLog, "old rotated log");
+        File.WriteAllText(expiredTxtLog, "old txt log");
+        File.WriteAllText(recentLog, "recent log");
+        File.WriteAllText(activeEngineLog, "active engine log");
+        File.WriteAllText(nonLogFile, "{}");
+        File.WriteAllText(nestedExpiredLog, "nested log must not be touched");
+
+        File.SetLastWriteTimeUtc(expiredDatedLog, fixedNowUtc.AddDays(-31));
+        File.SetLastWriteTimeUtc(expiredRotatedLog, fixedNowUtc.AddDays(-45));
+        File.SetLastWriteTimeUtc(expiredTxtLog, fixedNowUtc.AddDays(-35));
+        File.SetLastWriteTimeUtc(recentLog, fixedNowUtc.AddDays(-15));
+        File.SetLastWriteTimeUtc(activeEngineLog, fixedNowUtc.AddDays(-90));
+        File.SetLastWriteTimeUtc(nonLogFile, fixedNowUtc.AddDays(-90));
+        File.SetLastWriteTimeUtc(nestedExpiredLog, fixedNowUtc.AddDays(-90));
+
+        var sw = Stopwatch.StartNew();
+        int pruned = HubStateStorage.PruneOldLogFiles(logsDir, maxAgeDays: 30, utcNow: fixedNowUtc);
+        sw.Stop();
+
+        Assert.Equal(3, pruned);
+        Assert.True(sw.Elapsed.TotalMilliseconds < 10.0,
+            $"PruneOldLogFiles took {sw.Elapsed.TotalMilliseconds:F3} ms (expected < 10 ms).");
+
+        Assert.False(File.Exists(expiredDatedLog));
+        Assert.False(File.Exists(expiredRotatedLog));
+        Assert.False(File.Exists(expiredTxtLog));
+
+        Assert.True(File.Exists(recentLog));
+        Assert.True(File.Exists(activeEngineLog));
+        Assert.True(File.Exists(nonLogFile));
+        Assert.True(File.Exists(nestedExpiredLog));
+
+        // Verify locked expired log file does not throw
+        string lockedOldLog = Path.Combine(logsDir, "locked.2026-09-01.log");
+        File.WriteAllText(lockedOldLog, "locked");
+        File.SetLastWriteTimeUtc(lockedOldLog, fixedNowUtc.AddDays(-40));
+        using (var exclusiveLock = new FileStream(lockedOldLog, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            int lockedPruned = HubStateStorage.PruneOldLogFiles(logsDir, maxAgeDays: 30, utcNow: fixedNowUtc);
+            Assert.Equal(0, lockedPruned);
+        }
+
+        Assert.True(File.Exists(lockedOldLog));
+        File.Delete(lockedOldLog);
+
+        // Verify RunFastStartupCheck automatically runs 30-day log pruning and reports count in StartupCheckReport
+        File.SetLastWriteTimeUtc(recentLog, DateTime.UtcNow.AddDays(-15));
+        string startupExpiredLog = Path.Combine(logsDir, "engine.2026-10-01.log");
+        File.WriteAllText(startupExpiredLog, "expired for startup check");
+        File.SetLastWriteTimeUtc(startupExpiredLog, DateTime.UtcNow.AddDays(-31));
+
+        StartupCheckReport report = HubStateStorage.RunFastStartupCheck(dataDir, out _);
+
+        Assert.Equal(1, report.PrunedLogFiles);
+        Assert.False(File.Exists(startupExpiredLog));
+        Assert.True(File.Exists(recentLog));
+        Assert.True(File.Exists(activeEngineLog));
+        Assert.False(report.RecoveredFromCrash);
+        Assert.False(report.HasBanner);
+        Assert.Contains("\"prunedLogFiles\": 1", report.ToJson(), StringComparison.Ordinal);
+        Assert.True(report.ElapsedMs < 10.0,
+            $"RunFastStartupCheck with log pruning took {report.ElapsedMs:F3} ms (expected < 10 ms).");
     }
 
     private static InstalledGameRecord CreateHealthyInstalledGame(string dataDir, string gameId, int bpackBytes)

@@ -3,14 +3,24 @@ import path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { handleRequest } from "../src/handler";
+import {
+  encodeBytesToBase64,
+  encodeUtf8ToBase64,
+  extractRecentErrorAndWarnLines,
+} from "../src/email";
+import { D1_DIAGNOSTICS_MAX_LENGTH, handleRequest } from "../src/handler";
 import worker from "../src/index";
-import type { Env, FetchLike } from "../src/types";
-import { MAX_BODY_BYTES } from "../src/validation";
+import { pruneExpiredRecords } from "../src/retention";
+import type { Env, ExecutionContextLike, FetchLike } from "../src/types";
+import { LOG_TEXT_MAX_LENGTH, MAX_BODY_BYTES } from "../src/validation";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const INIT_MIGRATION_SQL = readFileSync(
   path.resolve(__dirname, "../migrations/0001_init.sql"),
+  "utf8",
+);
+const INDEX_MIGRATION_SQL = readFileSync(
+  path.resolve(__dirname, "../migrations/0002_created_at_index.sql"),
   "utf8",
 );
 
@@ -126,6 +136,7 @@ const openHandles: TestDatabaseHandle[] = [];
 function createInMemoryD1(): TestDatabaseHandle {
   const sqlite = new DatabaseSync(":memory:");
   sqlite.exec(INIT_MIGRATION_SQL);
+  sqlite.exec(INDEX_MIGRATION_SQL);
 
   const d1 = {
     prepare(query: string) {
@@ -171,6 +182,7 @@ interface RecordedResendCall {
     subject: string;
     text: string;
     html: string;
+    attachments?: Array<{ filename: string; content: string }>;
   };
 }
 
@@ -218,6 +230,7 @@ function createTestEnv(db: D1Database, overrides?: Partial<Env>): Env {
     ALLOWED_APP_ID: "",
     RATE_LIMIT_MAX_REQUESTS: "5",
     RATE_LIMIT_WINDOW_SECONDS: "600",
+    RETENTION_DAYS: "30",
     ...overrides,
   };
 }
@@ -562,6 +575,16 @@ describe("Validation, Sanitization, and Payload Limits", () => {
         description: "Valid description here.",
         diagnostics: "x".repeat(16001),
       },
+      {
+        title: "Valid title",
+        description: "Valid description here.",
+        logText: 42,
+      },
+      {
+        title: "Valid title",
+        description: "Valid description here.",
+        logText: "L".repeat(LOG_TEXT_MAX_LENGTH + 1),
+      },
     ];
 
     for (const payload of invalidPayloads) {
@@ -607,7 +630,7 @@ describe("Validation, Sanitization, and Payload Limits", () => {
     expect(maxBoundaryRes.status).toBe(201);
   });
 
-  it("rejects payloads over 32 KB with 413 (both via Content-Length and streaming body)", async () => {
+  it("rejects payloads over 768 KB with 413 (both via Content-Length and streaming body)", async () => {
     const db = createInMemoryD1();
     const env = createTestEnv(db.d1);
     const { fetchFn } = createMockResendFetch();
@@ -615,7 +638,7 @@ describe("Validation, Sanitization, and Payload Limits", () => {
     const oversizedJson = JSON.stringify({
       title: "Oversized body",
       description: "Valid description text.",
-      diagnostics: "z".repeat(MAX_BODY_BYTES + 1024),
+      logText: "z".repeat(MAX_BODY_BYTES + 1024),
     });
 
     const withContentLengthRes = await handleRequest(
@@ -839,6 +862,8 @@ describe("Resend Email Formatting and Secret Routing", () => {
     expect(call.body.html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(call.body.html).not.toContain("<script>");
     expect(call.body.html).toContain("&lt;raw&gt;&amp;&quot;&#39;");
+    // Backwards-compatible: when logText is omitted, no attachment is added.
+    expect(call.body.attachments).toBeUndefined();
   });
 
   it("marks email_status='failed' in D1 and returns 502 when Resend fails", async () => {
@@ -863,6 +888,439 @@ describe("Resend Email Formatting and Secret Routing", () => {
       .prepare("SELECT id, email_status FROM feedback WHERE id = 1")
       .get() as { id: number; email_status: string };
     expect(row).toEqual({ id: 1, email_status: "failed" });
+  });
+});
+
+describe("Full Log File Attachment & Compact D1 Storage", () => {
+  it("encodes arbitrary binary & multi-byte UTF-8 payloads stack-safely to exact RFC 4648 Base64", () => {
+    const edgeCases = [
+      "",
+      "M",
+      "Ma",
+      "Man",
+      "Hello, Sensor Wall! 墙面互动 🎯 café naïve\r\nline 2\n",
+      "A".repeat(12_287),
+      "B".repeat(12_288),
+      "C".repeat(12_289),
+    ];
+
+    for (const sample of edgeCases) {
+      const expected = Buffer.from(sample, "utf8").toString("base64");
+      expect(encodeUtf8ToBase64(sample)).toBe(expected);
+      expect(encodeBytesToBase64(new TextEncoder().encode(sample))).toBe(
+        expected,
+      );
+    }
+
+    // Exercise 512 KB raw byte buffer to verify zero RangeError / stack overflow.
+    const bigBytes = new Uint8Array(512 * 1024);
+    for (let i = 0; i < bigBytes.length; i += 1) {
+      bigBytes[i] = (i * 31) & 0xff;
+    }
+    const encodedBig = encodeBytesToBase64(bigBytes);
+    expect(Buffer.from(encodedBig, "base64").equals(Buffer.from(bigBytes))).toBe(
+      true,
+    );
+  });
+
+  it("attaches a ~400 KB multi-byte UTF-8 logText byte-for-byte via Resend, extracts latest 60 [ERROR]/[WARN] lines inline, and keeps D1 compact", async () => {
+    const db = createInMemoryD1();
+    const env = createTestEnv(db.d1);
+    const { fetchFn, calls } = createMockResendFetch();
+
+    // Build a realistic ~400 KB multi-byte UTF-8 engine log with >60 [ERROR]/[WARN] entries,
+    // CJK text, emojis, accented text, HTML characters, CRLF & LF newlines, and a trailing newline.
+    const logLines: string[] = [];
+    logLines.push(
+      "2026-05-15T12:00:00.000Z [INFO] Booting Sensor Wall Hub — 传感器墙面 🎯 café",
+    );
+
+    // Emit 75 [ERROR]/[WARN] lines mixed with bulk [INFO] telemetry so total size is ~400 KB.
+    for (let i = 1; i <= 75; i += 1) {
+      const level = i % 2 === 0 ? "ERROR" : "WARN";
+      logLines.push(
+        `2026-05-15T12:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}.000Z [${level}] Issue #${i} センサー検出 <tag-${i}> 🎯`,
+      );
+      for (let j = 0; j < 25; j += 1) {
+        logLines.push(
+          `2026-05-15T12:00:01.000Z [INFO] frame=${i * 100 + j} lidar_pts=360 hit=(0.512,0.734) locale=zh-CN/fr-FR café 墙面调试日志 payload=${"x".repeat(120)}`,
+        );
+      }
+    }
+
+    const uniqueLogCanary = "UNIQUE_LOG_ONLY_CANARY_MUST_NEVER_BE_IN_D1_9981";
+    logLines.push(
+      `2026-05-15T12:59:59.000Z [INFO] ${uniqueLogCanary} — trailing CRLF preserved\r`,
+    );
+    const largeLogText = `${logLines.join("\n")}\n`;
+    const largeLogUtf8Bytes = Buffer.byteLength(largeLogText, "utf8");
+    expect(largeLogUtf8Bytes).toBeGreaterThan(300 * 1024);
+    expect(largeLogUtf8Bytes).toBeLessThan(512 * 1024);
+    expect(largeLogText.length).toBeLessThanOrEqual(LOG_TEXT_MAX_LENGTH);
+
+    // Also submit a 4,000-char diagnostics snapshot so we verify D1 compacts it to <= 1,024 chars
+    // while Resend still receives the complete diagnostics.
+    const fullDiagnostics = [
+      "hubVersion=0.6.0",
+      "lidar=COM3 (RPLIDAR A2M8)",
+      `payload=${"D".repeat(3800)}`,
+      "DIAGNOSTICS_TAIL_MARKER_FOR_EMAIL_ONLY",
+    ].join("\n");
+    expect(fullDiagnostics.length).toBeGreaterThan(3000);
+
+    const res = await handleRequest(
+      makeFeedbackRequest({
+        title: "Large engine log attachment test",
+        description:
+          "Verifying full 400 KB UTF-8 log attachment, recent warnings/errors inline, and compact D1 storage.",
+        gameId: "target-pop",
+        gameVersion: "0.2.0",
+        hubVersion: "0.6.0",
+        diagnostics: fullDiagnostics,
+        logText: largeLogText,
+      }),
+      env,
+      { fetchFn, now: () => Date.UTC(2026, 4, 15, 13, 0, 0) },
+    );
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ ok: true, feedbackId: 1 });
+    expect(calls).toHaveLength(1);
+
+    const call = calls[0]!;
+    expect(call.body.attachments).toHaveLength(1);
+    const attachment = call.body.attachments![0]!;
+    expect(attachment.filename).toBe("feedback-1-engine.log");
+
+    // Decoded attachment must match original multi-byte UTF-8 logText byte-for-byte.
+    const decodedBytes = Buffer.from(attachment.content, "base64");
+    const expectedBytes = Buffer.from(largeLogText, "utf8");
+    expect(decodedBytes.equals(expectedBytes)).toBe(true);
+    expect(decodedBytes.toString("utf8")).toBe(largeLogText);
+
+    // Inline "Recent Errors & Warnings" section includes ONLY the latest 60 matching lines (#16..#75).
+    const extracted = extractRecentErrorAndWarnLines(largeLogText);
+    expect(extracted).toHaveLength(60);
+    expect(extracted[0]).toContain("Issue #16 ");
+    expect(extracted[59]).toContain("Issue #75 ");
+
+    expect(call.body.text).toContain("Recent Errors & Warnings");
+    expect(call.body.text).toContain("Issue #16 ");
+    expect(call.body.text).toContain("Issue #75 ");
+    expect(call.body.text).not.toContain("Issue #15 ");
+    expect(call.body.text).not.toContain(uniqueLogCanary);
+    expect(call.body.text).toContain("DIAGNOSTICS_TAIL_MARKER_FOR_EMAIL_ONLY");
+
+    expect(call.body.html).toContain("Recent Errors &amp; Warnings");
+    expect(call.body.html).toContain("Issue #75 ");
+    expect(call.body.html).toContain("&lt;tag-75&gt;");
+    expect(call.body.html).not.toContain("<tag-75>");
+    expect(call.body.html).not.toContain("Issue #15 ");
+    expect(call.body.html).not.toContain(uniqueLogCanary);
+
+    // D1 row MUST stay compact: NEVER store logText anywhere, and diagnostics <= 1,024 chars!
+    const row = db.sqlite
+      .prepare("SELECT * FROM feedback WHERE id = 1")
+      .get() as unknown as FeedbackRow;
+    expect(row.diagnostics).not.toBeNull();
+    expect(row.diagnostics!.length).toBeLessThanOrEqual(
+      D1_DIAGNOSTICS_MAX_LENGTH,
+    );
+    expect(row.diagnostics!.endsWith("...[truncated]")).toBe(true);
+    expect(row.diagnostics).not.toContain("DIAGNOSTICS_TAIL_MARKER_FOR_EMAIL_ONLY");
+
+    const serializedRow = JSON.stringify(row);
+    expect(serializedRow).not.toContain(uniqueLogCanary);
+    expect(serializedRow).not.toContain("Issue #75 ");
+  });
+
+  it("handles logText with no [ERROR]/[WARN] lines and omits attachments when logText is blank", async () => {
+    const db = createInMemoryD1();
+    const env = createTestEnv(db.d1);
+    const { fetchFn, calls } = createMockResendFetch();
+
+    const infoOnlyLog = "2026-05-15T12:00:00Z [INFO] Smooth 60 FPS run\n";
+    const infoRes = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Info only log",
+          description: "Submitting a clean engine log with zero warnings or errors.",
+          logText: infoOnlyLog,
+        },
+        { ip: "203.0.113.11" },
+      ),
+      env,
+      { fetchFn },
+    );
+    expect(infoRes.status).toBe(201);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.attachments).toHaveLength(1);
+    expect(calls[0]!.body.attachments![0]!.filename).toBe(
+      "feedback-1-engine.log",
+    );
+    expect(
+      Buffer.from(calls[0]!.body.attachments![0]!.content, "base64").toString(
+        "utf8",
+      ),
+    ).toBe(infoOnlyLog);
+    expect(calls[0]!.body.text).toContain(
+      "(no [ERROR] or [WARN] lines found in attached log)",
+    );
+
+    const blankLogRes = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Whitespace log omitted",
+          description: "Blank logText must be treated as omitted with no attachment.",
+          logText: "   \n\t  ",
+        },
+        { ip: "203.0.113.12" },
+      ),
+      env,
+      { fetchFn },
+    );
+    expect(blankLogRes.status).toBe(201);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.body.attachments).toBeUndefined();
+  });
+});
+
+describe("Automatic 30-Day D1 Retention Cleanup & Monotonic IDs", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+
+  it("prunes 31-day-old feedback & >24h rate_limits via scheduled(), keeps 29-day-old rows, and preserves strictly monotonic IDs", async () => {
+    const db = createInMemoryD1();
+    const env = createTestEnv(db.d1, { RETENTION_DAYS: "30" });
+    const { fetchFn } = createMockResendFetch();
+
+    // Confirm index migration ran cleanly.
+    const indexRow = db.sqlite
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_feedback_created_at'",
+      )
+      .get() as { name: string } | undefined;
+    expect(indexRow?.name).toBe("idx_feedback_created_at");
+
+    const nowMs = Date.UTC(2026, 6, 1, 3, 0, 0); // 2026-07-01T03:00:00.000Z
+
+    // Seed 4 feedback rows via real POST requests at 35d, 31d, 29d, and 1d ago -> IDs 1, 2, 3, 4.
+    const agesDays = [35, 31, 29, 1];
+    for (let i = 0; i < agesDays.length; i += 1) {
+      const createdAtMs = nowMs - agesDays[i]! * DAY_MS;
+      const res = await handleRequest(
+        makeFeedbackRequest(
+          {
+            title: `Historical feedback (${agesDays[i]}d old)`,
+            description: `Feedback created ${agesDays[i]} days prior to scheduled retention run.`,
+          },
+          { ip: `198.51.100.${i + 10}` },
+        ),
+        env,
+        { fetchFn, now: () => createdAtMs },
+      );
+      expect(res.status).toBe(201);
+      expect(await res.json()).toEqual({ ok: true, feedbackId: i + 1 });
+    }
+
+    // Seed explicit rate_limits rows: one 25h old (must be pruned) and one 1h old (must be kept).
+    db.sqlite.exec("DELETE FROM rate_limits;");
+    db.sqlite
+      .prepare("INSERT INTO rate_limits (ip_hash, created_at_ms) VALUES (?, ?)")
+      .run("expired_ip_hash", nowMs - 25 * HOUR_MS);
+    db.sqlite
+      .prepare("INSERT INTO rate_limits (ip_hash, created_at_ms) VALUES (?, ?)")
+      .run("recent_ip_hash", nowMs - 1 * HOUR_MS);
+
+    // Invoke Worker's exported `scheduled()` cron handler.
+    const waitUntilPromises: Promise<unknown>[] = [];
+    const mockCtx = {
+      waitUntil(promise: Promise<unknown>) {
+        waitUntilPromises.push(promise);
+      },
+    } as unknown as ExecutionContext;
+
+    await worker.scheduled(
+      {
+        scheduledTime: nowMs,
+        cron: "0 3 * * *",
+        noRetry() {},
+      } as ScheduledController,
+      env,
+      mockCtx,
+    );
+    await Promise.all(waitUntilPromises);
+
+    // Rows 1 (35d) and 2 (31d) must be deleted; rows 3 (29d) and 4 (1d) must remain.
+    const remainingFeedback = db.sqlite
+      .prepare("SELECT id, title FROM feedback ORDER BY id ASC")
+      .all() as Array<{ id: number; title: string }>;
+    expect(remainingFeedback.map((r) => r.id)).toEqual([3, 4]);
+
+    // Only the 1h-old rate_limits entry must remain.
+    const remainingRates = db.sqlite
+      .prepare("SELECT ip_hash FROM rate_limits ORDER BY id ASC")
+      .all() as Array<{ ip_hash: string }>;
+    expect(remainingRates).toEqual([{ ip_hash: "recent_ip_hash" }]);
+
+    // Next POST /v1/feedback MUST allocate strictly monotonic id = 5 (prevMax + 1).
+    const nextRes = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Post-prune submission",
+          description: "Confirming Feedback ID continues monotonically after pruning.",
+        },
+        { ip: "198.51.100.99" },
+      ),
+      env,
+      { fetchFn, now: () => nowMs + 1000 },
+    );
+    expect(nextRes.status).toBe(201);
+    expect(await nextRes.json()).toEqual({ ok: true, feedbackId: 5 });
+
+    // Even when ALL rows in `feedback` are pruned (table becomes empty), sqlite_sequence
+    // still preserves max ID (5), so the next submission allocates ID 6 (never 1!).
+    const pruneAllResult = await pruneExpiredRecords(
+      db.d1,
+      30,
+      nowMs + 45 * DAY_MS,
+    );
+    expect(pruneAllResult.feedbackDeleted).toBe(3); // IDs 3, 4, 5
+    const emptyCount = db.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM feedback")
+      .get() as { cnt: number };
+    expect(emptyCount.cnt).toBe(0);
+
+    const afterEmptyRes = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "After full table prune",
+          description: "Confirming AUTOINCREMENT never resets IDs to 1 after empty table.",
+        },
+        { ip: "198.51.100.100" },
+      ),
+      env,
+      { fetchFn, now: () => nowMs + 45 * DAY_MS + 1000 },
+    );
+    expect(afterEmptyRes.status).toBe(201);
+    expect(await afterEmptyRes.json()).toEqual({ ok: true, feedbackId: 6 });
+  });
+
+  it("runs opportunistic non-blocking retention cleanup via ctx.waitUntil on POST /v1/feedback without breaking requests", async () => {
+    const db = createInMemoryD1();
+    const env = createTestEnv(db.d1, { RETENTION_DAYS: "30" });
+    const { fetchFn } = createMockResendFetch();
+
+    const nowMs = Date.UTC(2026, 6, 15, 10, 0, 0);
+
+    // Seed one 31-day-old row (id=1) and one 29-day-old row (id=2).
+    db.sqlite
+      .prepare(
+        `INSERT INTO feedback (created_at, title, description, email_status)
+         VALUES (?, ?, ?, 'sent')`,
+      )
+      .run(
+        new Date(nowMs - 31 * DAY_MS).toISOString(),
+        "Expired row",
+        "Older than 30 days.",
+      );
+    db.sqlite
+      .prepare(
+        `INSERT INTO feedback (created_at, title, description, email_status)
+         VALUES (?, ?, ?, 'sent')`,
+      )
+      .run(
+        new Date(nowMs - 29 * DAY_MS).toISOString(),
+        "Fresh row",
+        "Newer than 30 days.",
+      );
+    db.sqlite
+      .prepare("INSERT INTO rate_limits (ip_hash, created_at_ms) VALUES (?, ?)")
+      .run("stale_rate_hash", nowMs - 26 * HOUR_MS);
+
+    const pendingTasks: Promise<unknown>[] = [];
+    const ctx: ExecutionContextLike = {
+      waitUntil(promise) {
+        pendingTasks.push(promise);
+      },
+    };
+
+    const res = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Triggers opportunistic prune",
+          description: "Valid POST triggers background retention cleanup via ctx.waitUntil.",
+        },
+        { ip: "203.0.113.200" },
+      ),
+      env,
+      { fetchFn, now: () => nowMs, ctx },
+    );
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ ok: true, feedbackId: 3 });
+    expect(pendingTasks.length).toBeGreaterThanOrEqual(1);
+
+    await Promise.all(pendingTasks);
+
+    const remainingIds = (
+      db.sqlite
+        .prepare("SELECT id FROM feedback ORDER BY id ASC")
+        .all() as Array<{ id: number }>
+    ).map((r) => r.id);
+    expect(remainingIds).toEqual([2, 3]);
+
+    const staleRateCount = db.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM rate_limits WHERE ip_hash = ?")
+      .get("stale_rate_hash") as { cnt: number };
+    expect(staleRateCount.cnt).toBe(0);
+  });
+
+  it("swallows opportunistic prune errors inside ctx.waitUntil so POST /v1/feedback still succeeds", async () => {
+    const db = createInMemoryD1();
+    const flakyD1 = {
+      prepare(query: string) {
+        if (query.startsWith("DELETE FROM feedback WHERE created_at <")) {
+          return {
+            bind() {
+              return {
+                async run() {
+                  throw new Error("Simulated transient D1 prune failure");
+                },
+              };
+            },
+          };
+        }
+        return db.d1.prepare(query);
+      },
+    } as unknown as D1Database;
+
+    const env = createTestEnv(flakyD1, { RETENTION_DAYS: "invalid" });
+    const { fetchFn } = createMockResendFetch();
+
+    const pendingTasks: Promise<unknown>[] = [];
+    const ctx: ExecutionContextLike = {
+      waitUntil(promise) {
+        pendingTasks.push(promise);
+      },
+    };
+
+    const res = await handleRequest(
+      makeFeedbackRequest(
+        {
+          title: "Resilient to prune error",
+          description: "Opportunistic retention cleanup errors must never break feedback submission.",
+        },
+        { ip: "203.0.113.201" },
+      ),
+      env,
+      { fetchFn, now: () => Date.UTC(2026, 6, 15, 10, 0, 0), ctx },
+    );
+
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ ok: true, feedbackId: 1 });
+    expect(pendingTasks).toHaveLength(1);
+    await expect(Promise.all(pendingTasks)).resolves.toBeDefined();
   });
 });
 
@@ -919,12 +1377,13 @@ describe("Strict Non-Disclosure of Recipient Email and API Key", () => {
       200,
     );
 
-    // 201 Created
+    // 201 Created (including optional logText attachment)
     const res201 = await handleRequest(
       makeFeedbackRequest(
         {
           title: "Success submission",
           description: "Valid submission verifying strict 201 payload.",
+          logText: "2026-05-15T12:00:00Z [WARN] Sensor recalibration needed\n",
         },
         { ip: "203.0.113.100" },
       ),

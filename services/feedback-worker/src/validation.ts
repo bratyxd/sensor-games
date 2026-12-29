@@ -1,12 +1,13 @@
 import type { ValidatedFeedbackInput } from "./types";
 
-export const MAX_BODY_BYTES = 32 * 1024; // 32 KB
+export const MAX_BODY_BYTES = 768 * 1024; // 768 KB
 export const TITLE_MIN_LENGTH = 3;
 export const TITLE_MAX_LENGTH = 120;
 export const DESCRIPTION_MIN_LENGTH = 10;
 export const DESCRIPTION_MAX_LENGTH = 4000;
 export const META_FIELD_MAX_LENGTH = 64;
 export const DIAGNOSTICS_MAX_LENGTH = 16000;
+export const LOG_TEXT_MAX_LENGTH = 512 * 1024; // 524,288 chars (512 KB)
 
 export type BodyReadResult =
   | { ok: true; text: string }
@@ -238,6 +239,21 @@ export function validateFeedbackPayload(raw: unknown): ValidationResult {
     }
   }
 
+  let logText: string | null = null;
+  if (record.logText !== undefined && record.logText !== null) {
+    if (typeof record.logText !== "string") {
+      details.push("logText must be a string when provided.");
+    } else if (record.logText.length > LOG_TEXT_MAX_LENGTH) {
+      details.push(
+        `logText must be at most ${LOG_TEXT_MAX_LENGTH} characters.`,
+      );
+    } else if (record.logText.trim().length > 0) {
+      // Preserve logText verbatim so the Resend attachment decodes byte-for-byte
+      // to the client's original log content.
+      logText = record.logText;
+    }
+  }
+
   if (details.length > 0) {
     return {
       ok: false,
@@ -255,6 +271,7 @@ export function validateFeedbackPayload(raw: unknown): ValidationResult {
       gameVersion,
       hubVersion,
       diagnostics,
+      logText,
     },
   };
 }

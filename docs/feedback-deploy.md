@@ -2,9 +2,11 @@
 
 This service relays user feedback from **Sensor Wall Hub** to your private inbox using the **Cloudflare `cf` 1.0 CLI** (`cloudflare.config.ts`) + **Cloudflare D1 SQLite** + **Resend HTTPS API**, with:
 
-- **Strictly atomic Feedback IDs (`#1`, `#2`, `#3`, …)** backed by Cloudflare D1 SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT` with `INSERT ... RETURNING id`).
+- **Strictly atomic Feedback IDs (`#1`, `#2`, `#3`, …)** backed by Cloudflare D1 SQLite (`INTEGER PRIMARY KEY AUTOINCREMENT` with `INSERT ... RETURNING id`). IDs remain strictly monotonic forever—even after old rows are pruned.
+- **Full log file attachments + compact D1 storage**: optional `logText` (up to 512 KB UTF-8) is attached verbatim as `feedback-<id>-engine.log` in the Resend email (Base64) with up to 60 recent `[ERROR]`/`[WARN]` lines extracted inline, while `logText` is **never** stored in D1 and D1 `diagnostics` is capped to a compact `<= 1,024`-char summary.
+- **Automatic 30-day D1 retention cleanup**: a daily Cloudflare Cron Trigger (`0 3 * * *` UTC, configurable via `RETENTION_DAYS = "30"`) plus non-blocking opportunistic `ctx.waitUntil` cleanup on `POST /v1/feedback` automatically deletes `feedback` rows older than 30 days and `rate_limits` rows older than 24 hours.
 - **Strict recipient privacy**: your destination email address is **never** committed to git, `cloudflare.config.ts`, the Hub `.exe`, or any HTTP response/error body. It lives exclusively in Cloudflare Worker Secrets (`FEEDBACK_TO_EMAIL`).
-- **Abuse protection**: strict JSON & field-length validation, 32 KB request cap, and D1-backed sliding-window per-IP rate limiting (5 submissions per 10 minutes per SHA-256-hashed IP).
+- **Abuse protection**: strict JSON & field-length validation, 768 KB request cap, and D1-backed sliding-window per-IP rate limiting (5 submissions per 10 minutes per SHA-256-hashed IP).
 - **$0/month free tier**: Cloudflare Workers (100k req/day) + D1 SQLite + Resend (3,000 emails/month, 100/day).
 
 ---
@@ -37,7 +39,7 @@ The script automatically:
 1. Installs npm dependencies in `services/feedback-worker/` if needed.
 2. Verifies Cloudflare auth (`npx cf auth whoami --json`, offering `npx cf auth login` if not signed in).
 3. Creates the D1 database (`sensor-games-feedback-db`) if it does not already exist and updates `FEEDBACK_DB`'s `id` in `services/feedback-worker/cloudflare.config.ts`.
-4. Applies remote D1 SQL migrations (`migrations/0001_init.sql`) via `npx cf d1 migrations apply <database-uuid> --dir ./migrations`.
+4. Applies remote D1 SQL migrations (`migrations/0001_init.sql`, `migrations/0002_created_at_index.sql`) via `npx cf d1 migrations apply <database-uuid> --dir ./migrations`.
 5. Deploys the Worker via `npx cf deploy` directly on your terminal (so first-time `*.workers.dev` subdomain registration prompts work interactively).
 6. Prompts securely (masked input, never echoed or passed on command lines) for:
    - `FEEDBACK_TO_EMAIL` (e.g. `feedback-owner@example.com`)
@@ -163,7 +165,7 @@ https://sensor-games-feedback.<your-subdomain>.workers.dev/v1/feedback
 
 - **Required Header**: `Content-Type: application/json` (charset parameter allowed)
 - **Optional Header**: `X-App-Id: <ALLOWED_APP_ID>` (only checked when `ALLOWED_APP_ID` is non-empty)
-- **Maximum Body Size**: `32,768` bytes (32 KB)
+- **Maximum Body Size**: `786,432` bytes (768 KB)
 - **Request JSON**:
   ```json
   {
@@ -172,20 +174,31 @@ https://sensor-games-feedback.<your-subdomain>.workers.dev/v1/feedback
     "gameId": "optional-game-slug (max 64 chars)",
     "gameVersion": "optional version string (max 64 chars)",
     "hubVersion": "optional Hub version string (max 64 chars)",
-    "diagnostics": "optional log/state snapshot (max 16000 chars)"
+    "diagnostics": "optional structured diagnostics snapshot (max 16000 chars; full text emailed, compact <= 1024-char summary stored in D1)",
+    "logText": "optional full session engine log (max 524288 chars / 512 KB; attached verbatim as feedback-<id>-engine.log via Resend + latest 60 [ERROR]/[WARN] lines inline, NEVER stored in D1)"
   }
   ```
+- **Backwards compatibility**: `logText` is optional; omitting it produces the classic email without an attachment.
 - **Responses**:
   - `201 Created`: `{ "ok": true, "feedbackId": 42 }`
   - `400 Bad Request`: invalid JSON or field validation error (`{ "ok": false, "error": "...", "details": [...] }`)
   - `403 Forbidden`: missing/mismatched `X-App-Id` (when `ALLOWED_APP_ID` is enabled)
   - `404 Not Found`: unknown path
   - `405 Method Not Allowed`: wrong HTTP method (includes `Allow` header)
-  - `413 Payload Too Large`: request exceeds 32 KB
+  - `413 Payload Too Large`: request exceeds 768 KB
   - `415 Unsupported Media Type`: `Content-Type` is not `application/json`
   - `429 Too Many Requests`: per-IP sliding-window limit exceeded (includes `Retry-After` header in seconds)
   - `500 Internal Server Error`: missing runtime secrets or unexpected database failure (generic message only)
   - `502 Bad Gateway`: Resend email delivery failed (row recorded with `email_status = 'failed'`; generic message only, never echoes upstream errors or secrets)
+
+### Automatic D1 Storage & 30-Day Retention
+
+- **Compact D1 rows**: `logText` is never persisted to Cloudflare D1. The `feedback.diagnostics` column stores only a compact truncated summary (`<= 1,024` chars, or `null` if omitted) so rows stay tiny (~0.5–1.5 KB) while the full diagnostics and `feedback-<id>-engine.log` attachment are delivered via Resend.
+- **Daily Cron Trigger (`0 3 * * *` UTC)**: configured in `services/feedback-worker/cloudflare.config.ts` via `triggers: [triggers.scheduled({ schedule: "0 3 * * *" })]`. Runs `scheduled(controller, env, ctx)` every day at 03:00 UTC to delete:
+  - `feedback` rows with `created_at` older than `RETENTION_DAYS` (default `"30"` days), accelerated by `idx_feedback_created_at` (`migrations/0002_created_at_index.sql`).
+  - `rate_limits` rows older than 24 hours.
+- **Opportunistic cleanup**: each valid `POST /v1/feedback` also schedules the same cleanup asynchronously via `ctx.waitUntil(...)` (non-blocking and error-caught), so expired rows are pruned promptly even before the next daily cron run.
+- **Monotonic Feedback IDs**: because `feedback.id` uses `INTEGER PRIMARY KEY AUTOINCREMENT`, SQLite retains `sqlite_sequence` across deletions, guaranteeing Feedback IDs never reset or collide after pruning.
 
 ---
 
