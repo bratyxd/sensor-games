@@ -13,8 +13,7 @@ on:
 
 permissions:
   contents: write
-  pages: write
-  id-token: write
+  actions: write
 
 jobs:
   export-and-release:
@@ -164,20 +163,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Upload Updated Catalog Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: published-catalog
-          path: catalog/
-          if-no-files-found: error
-
-  deploy-pages:
-    name: Deploy Catalog to GitHub Pages
-    needs: export-and-release
-    uses: ./.github/workflows/pages-manifest.yml
-    with:
-      catalog_artifact: published-catalog
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
+      - name: Trigger GitHub Pages Catalog Deployment (on main)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & gh workflow run pages-manifest.yml -R '${{ github.repository }}' --ref main
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -92,7 +92,7 @@ public sealed class HubSettings
             ? HubVersion.DefaultCatalogUrl
             : CatalogUrl.Trim();
         FeedbackEndpointUrl = string.IsNullOrWhiteSpace(FeedbackEndpointUrl)
-            ? string.Empty
+            ? HubVersion.DefaultFeedbackEndpointUrl
             : FeedbackEndpointUrl.Trim();
         FeedbackAppId = string.IsNullOrWhiteSpace(FeedbackAppId)
             ? string.Empty
@@ -116,7 +116,9 @@ public sealed class HubSettings
             return envUrl.Trim();
         }
 
-        return string.IsNullOrWhiteSpace(FeedbackEndpointUrl) ? string.Empty : FeedbackEndpointUrl.Trim();
+        return string.IsNullOrWhiteSpace(FeedbackEndpointUrl)
+            ? HubVersion.DefaultFeedbackEndpointUrl
+            : FeedbackEndpointUrl.Trim();
     }
 
     /// <summary>
@@ -459,7 +461,7 @@ public static class HubSettingsStorage
         writer.WriteBoolean("debugOverlayEnabled"u8, settings.DebugOverlayEnabled);
         writer.WriteBoolean("showCrosshairs"u8, settings.ShowCrosshairs);
         writer.WriteString("catalogUrl"u8, settings.CatalogUrl ?? HubVersion.DefaultCatalogUrl);
-        writer.WriteString("feedbackEndpointUrl"u8, settings.FeedbackEndpointUrl ?? string.Empty);
+        writer.WriteString("feedbackEndpointUrl"u8, string.IsNullOrWhiteSpace(settings.FeedbackEndpointUrl) ? HubVersion.DefaultFeedbackEndpointUrl : settings.FeedbackEndpointUrl);
         writer.WriteString("feedbackAppId"u8, settings.FeedbackAppId ?? string.Empty);
         writer.WriteEndObject();
     }

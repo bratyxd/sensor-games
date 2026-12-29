@@ -196,6 +196,48 @@ public sealed class FeedbackClientServiceTests : IDisposable
         Assert.DoesNotContain("LogLineNumber=10", diag);
         Assert.DoesNotContain("@", diag, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task BuildFeedbackPostUrl_NormalizesBaseAndFullUrls_AndDefaultSettingMatchesLiveWorker()
+    {
+        const string expectedDefault = "https://sensor-games-feedback.bratyxd.workers.dev/v1/feedback";
+
+        HubSettings defaults = HubSettings.CreateDefault();
+        Assert.Equal(expectedDefault, defaults.FeedbackEndpointUrl);
+        Assert.Equal(expectedDefault, defaults.ResolveFeedbackEndpointUrl());
+
+        Assert.Equal(expectedDefault, FeedbackClientService.BuildFeedbackPostUrl("https://sensor-games-feedback.bratyxd.workers.dev"));
+        Assert.Equal(expectedDefault, FeedbackClientService.BuildFeedbackPostUrl("https://sensor-games-feedback.bratyxd.workers.dev/"));
+        Assert.Equal(expectedDefault, FeedbackClientService.BuildFeedbackPostUrl("https://sensor-games-feedback.bratyxd.workers.dev/v1/feedback"));
+        Assert.Equal(expectedDefault, FeedbackClientService.BuildFeedbackPostUrl("https://sensor-games-feedback.bratyxd.workers.dev/v1/feedback/"));
+        Assert.Equal(expectedDefault, FeedbackClientService.BuildFeedbackPostUrl("https://sensor-games-feedback.bratyxd.workers.dev/v1/feedback/v1/feedback"));
+
+        // Verify live HTTP POST hits exact /v1/feedback whether given base URL or full /v1/feedback URL
+        string lastPath = string.Empty;
+        using var server = new FeedbackMockServer(async (req, resp) =>
+        {
+            lastPath = req.Url?.AbsolutePath ?? string.Empty;
+            byte[] okBytes = Encoding.UTF8.GetBytes("{\"ok\":true,\"feedbackId\":42}");
+            resp.StatusCode = 201;
+            resp.ContentType = "application/json";
+            await resp.OutputStream.WriteAsync(okBytes).ConfigureAwait(false);
+        });
+
+        using var client = new FeedbackClientService();
+        var req = new FeedbackSubmissionRequest
+        {
+            Title = "URL normalization test",
+            Description = "Testing both base URL and full /v1/feedback URL.",
+        };
+
+        FeedbackSubmitResult rBase = await client.SubmitAsync(server.BaseUrl, req);
+        Assert.True(rBase.Ok);
+        Assert.Equal("/v1/feedback", lastPath);
+
+        FeedbackSubmitResult rFull = await client.SubmitAsync(server.BaseUrl + "/v1/feedback", req);
+        Assert.True(rFull.Ok);
+        Assert.Equal("/v1/feedback", lastPath);
+    }
 }
 
 internal sealed class FeedbackMockServer : IDisposable

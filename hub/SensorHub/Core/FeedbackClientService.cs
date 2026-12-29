@@ -86,6 +86,11 @@ public sealed class FeedbackClientService : IDisposable
     public static string BuildFeedbackPostUrl(string endpointBaseUrl)
     {
         string trimmed = endpointBaseUrl.Trim().TrimEnd('/');
+        while (trimmed.EndsWith("/v1/feedback/v1/feedback", StringComparison.OrdinalIgnoreCase))
+        {
+            trimmed = trimmed.Substring(0, trimmed.Length - "/v1/feedback".Length);
+        }
+
         if (trimmed.EndsWith("/v1/feedback", StringComparison.OrdinalIgnoreCase))
         {
             return trimmed;

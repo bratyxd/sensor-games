@@ -9,7 +9,7 @@ public static class HubVersion
     public const string DefaultCatalogUrl = "https://bratyxd.github.io/sensor-games/manifest.json";
     public const string FeedbackEndpointEnvVar = "SENSOR_HUB_FEEDBACK_URL";
     public const string FeedbackAppIdEnvVar = "SENSOR_HUB_FEEDBACK_APP_ID";
-    public const string DefaultFeedbackEndpointUrl = "";
+    public const string DefaultFeedbackEndpointUrl = "https://sensor-games-feedback.bratyxd.workers.dev/v1/feedback";
 
     public static bool IsVersionAtLeast(string actualVersion, string minimumVersion)
     {
