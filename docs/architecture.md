@@ -33,15 +33,16 @@ sensor-games/
 │       ├── src/Simulation/           # Pure deterministic Fix32/DetRng sim (zero SDL/GPU/View/SerialPort)
 │       ├── src/View/                 # Bring Engine rendering, audio & ISensorGamePlugin entry
 │       ├── tests/SimTests/           # Standalone simulation unit tests (determinism, 0 GC, 0 leaks)
-│       ├── playtest/round.json       # Deterministic wall_hit (u, v) verification script
-│       └── thumbnail.png             # Hub catalog card art (copied to catalog/thumbnails/<slug>.png)
+│       ├── playtest/round.json       # Deterministic wall_hit (u, v) verification + thumbnail screenshot cue
+│       └── thumbnail.png             # Representative 640x360 16:9 in-game screenshot (copied to catalog/thumbnails/<slug>.png)
 ├── catalog/
 │   ├── manifest.json                 # Published static catalog served by GitHub Pages
-│   └── thumbnails/                   # Exported card thumbnails (<slug>.png)
+│   └── thumbnails/                   # Exported 16:9 in-game card thumbnails (<slug>.png)
 ├── services/
 │   └── feedback-worker/              # Cloudflare Worker + D1 + Resend relay (POST /v1/feedback)
 ├── scripts/
 │   ├── get_sdk.ps1                   # Downloads/caches Bring Engine SDK v0.26.0 & writes .bring-sdk.props
+│   ├── capture_thumbnail.ps1         # Runs SensorHub --hidden --capture-thumbnail to save 640x360 in-game PNG
 │   ├── export_game.ps1               # Packs .bpack, enforces 0 loose textures, builds deterministic plugin zip
 │   ├── build_hub.ps1                 # Publishes SensorHub win-x64 ReadyToRun single-file archive + SHA256SUMS
 │   ├── publish_game.ps1              # Runs export + SimTests + creates/updates GitHub Release game-<slug>-v<ver>
@@ -163,7 +164,13 @@ All persistent Hub files live under `%LOCALAPPDATA%\SensorHub\` (overridable wit
 - `hub_state.json` (`.tmp` write-through + `.bak`)
 - `refresh.lock` (present only while a manual Refresh is actively modifying disk)
 - `games/<slug>/` (installed games), `games/_tmp/`, `games/_staging/`, `games/<slug>.old`
+- `thumbnails/<slug>.png` (cached 640x360 16:9 in-game screenshots rendered in Hub game cards)
 - `Logs/engine.log`
+
+**Game Card In-Game Screenshot Thumbnails (`HubThumbnailCache` & `scripts/capture_thumbnail.ps1`)**:
+- Every game card in `SensorHub` renders a crisp 16:9 preview image (`HubThumbnailCache`, isolated under reserved `BundleId(0xFFFE, 4000)` + dedicated `LinearArena` so Hub/game teardown remains at **0 leaked native bytes**) resolved in priority order: `<dataDir>\thumbnails\<slug>.png`, `<gameInstallDir>\thumbnail.png`, `<gameInstallDir>\raw_assets\meta\thumbnail.png` (falling back to a clean dark-slate placeholder frame if missing or corrupt).
+- During game development, `scripts/capture_thumbnail.ps1 -Game <slug>` (also supporting `-Game template`) builds the game plugin and `SensorHub`, launches `SensorHub --hidden --playtest-game <gameDir> --capture-thumbnail <outPath> --thumb-width 640 --thumb-height 360` with Hub chrome hidden, runs `playtest/round.json` deterministically to its peak-action `{ "cmd": "screenshot", "path": "thumbnail" }` cue, downsamples the offscreen framebuffer to `640x360` PNG, and verifies zero native leaks on exit.
+- `scripts/export_game.ps1` copies `games/<slug>/thumbnail.png` into `catalog/thumbnails/<slug>.png` for GitHub Pages (`thumbnailUrl`).
 
 **Fast Startup Consistency Check (`HubStateStorage.RunFastStartupCheck`)**:
 - Runs offline in **<10 ms** on every launch with **zero network requests**, **zero auto-refresh**, and **zero SHA-256 re-hashing** of healthy games.
@@ -173,7 +180,7 @@ All persistent Hub files live under `%LOCALAPPDATA%\SensorHub\` (overridable wit
 **Manual Refresh Games (`CatalogRefreshService`)**:
 - Runs **only** when the operator explicitly clicks **Refresh Games**.
 - Displays a blocking progress modal (overall progress, current game download/verify/install progress, and per-game status list) preventing game launches until the refresh finishes or cancels.
-- Writes `refresh.lock`, fetches `manifest.json`, skips games whose installed SHA-256 matches, streams missing/updated zips to `games/_tmp/<slug>.zip.tmp`, verifies SHA-256 strictly before extraction, extracts with Zip-Slip path validation into `games/_staging/<slug>/`, atomically swaps via `games/<slug>.old`, saves `hub_state.json` atomically, and removes `refresh.lock`.
+- Writes `refresh.lock`, fetches `manifest.json`, skips games whose installed SHA-256 matches, streams missing/updated zips to `games/_tmp/<slug>.zip.tmp`, verifies SHA-256 strictly before extraction, extracts with Zip-Slip path validation into `games/_staging/<slug>/`, atomically swaps via `games/<slug>.old`, refreshes `thumbnails/<slug>.png` atomically when `thumbnailUrl` is present (invalidating `HubThumbnailCache` on the Main Thread so updated screenshots show immediately), saves `hub_state.json` atomically, and removes `refresh.lock`.
 
 ---
 

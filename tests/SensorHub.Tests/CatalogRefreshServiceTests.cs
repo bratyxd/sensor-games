@@ -235,6 +235,51 @@ public sealed class CatalogRefreshServiceTests : IDisposable
         Assert.False(File.Exists(HubStateStorage.GetRefreshLockPath(dataDir)));
     }
 
+    [Fact]
+    public async Task Refresh_AlwaysUpdatesCatalogThumbnail_EvenWhenGameZipSha256IsUnchanged()
+    {
+        string dataDir = Path.Combine(_tempRoot, "thumb_refresh_unchanged_sha");
+        byte[] alphaZip = CreateGameZip("alpha", "Alpha Wall", "1.0.0", dllPayload: "ALPHA_DLL_V1", bpackPayload: "ALPHA_BPACK_V1");
+        string alphaHash = ComputeSha256Hex(alphaZip);
+
+        byte[] thumbV1 = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x11, 0x22, 0x33 };
+        byte[] thumbV2 = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
+
+        using var server = new LocalMockHttpServer();
+        server.SetRoute("/zips/alpha-1.0.0.zip", alphaZip);
+        server.SetRoute("/thumbs/alpha.png", thumbV1);
+        server.SetRoute("/manifest.json", BuildManifestJson(new[]
+        {
+            MakeEntry("alpha", "Alpha Wall", "1.0.0", alphaHash, alphaZip.Length, "/zips/alpha-1.0.0.zip", "/thumbs/alpha.png"),
+        }));
+
+        using var svc = new CatalogRefreshService();
+
+        // 1. Initial refresh downloads game zip + thumbnail into <dataDir>\thumbnails\alpha.png
+        RefreshResult r1 = await svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", new HubStateData());
+        Assert.True(r1.Succeeded, r1.ErrorMessage);
+        Assert.Equal(1, r1.InstalledCount);
+
+        string catalogThumbPath = HubStateStorage.GetThumbnailPath(dataDir, "alpha");
+        Assert.True(File.Exists(catalogThumbPath));
+        Assert.Equal(thumbV1, File.ReadAllBytes(catalogThumbPath));
+
+        // 2. Replace thumbnail on server WITHOUT changing the game's zip SHA-256
+        server.SetRoute("/thumbs/alpha.png", thumbV2);
+        server.ClearRequestLog();
+
+        RefreshResult r2 = await svc.RefreshAsync(dataDir, server.BaseUrl + "/manifest.json", r1.UpdatedState);
+        Assert.True(r2.Succeeded, r2.ErrorMessage);
+        Assert.Equal(0, r2.InstalledCount);
+        Assert.Equal(1, r2.UpToDateCount);
+
+        // Zip was NOT re-downloaded, but thumbnail WAS refreshed atomically!
+        Assert.DoesNotContain(server.RequestedPaths, p => p.StartsWith("/zips/", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains("/thumbs/alpha.png", server.RequestedPaths);
+        Assert.Equal(thumbV2, File.ReadAllBytes(catalogThumbPath));
+        Assert.False(File.Exists(catalogThumbPath + ".tmp"));
+    }
+
     private static CatalogGameEntry MakeEntry(
         string id,
         string name,

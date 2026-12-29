@@ -398,6 +398,13 @@ public sealed class CatalogRefreshService : IDisposable
 
                 if (alreadyUpToDate && existing != null)
                 {
+                    // Always refresh <dataDir>\thumbnails\<slug>.png on explicit Refresh even when zip SHA-256 is unchanged
+                    if (!string.IsNullOrWhiteSpace(entry.ThumbnailUrl))
+                    {
+                        string resolvedThumbUrl = ResolveRelativeUrl(catalogUrl, entry.ThumbnailUrl);
+                        await TryRefreshCatalogThumbnailAsync(resolvedThumbUrl, dataDir, entry.Id, copyIntoGameDir: null, ct).ConfigureAwait(false);
+                    }
+
                     existing.Name = entry.Name;
                     existing.Description = entry.Description;
                     existing.MinHubVersion = entry.MinHubVersion;
@@ -611,12 +618,12 @@ public sealed class CatalogRefreshService : IDisposable
                     long gameJsonSize = new FileInfo(stagedManifestPath).Length;
                     List<ExpectedFileRecord> expectedBpacks = CollectBpackRecords(gameStagingDir);
 
-                    // Download optional thumbnail into staging dir (best-effort)
+                    // Download optional thumbnail atomically into <dataDir>\thumbnails\<slug>.png (and copy into staging dir)
                     string thumbnailRelPath = string.Empty;
                     if (!string.IsNullOrWhiteSpace(entry.ThumbnailUrl))
                     {
                         string resolvedThumbUrl = ResolveRelativeUrl(catalogUrl, entry.ThumbnailUrl);
-                        thumbnailRelPath = await TryDownloadThumbnailAsync(resolvedThumbUrl, gameStagingDir, ct).ConfigureAwait(false);
+                        thumbnailRelPath = await TryRefreshCatalogThumbnailAsync(resolvedThumbUrl, dataDir, entry.Id, gameStagingDir, ct).ConfigureAwait(false);
                     }
                     else if (!string.IsNullOrWhiteSpace(gameManifest.Thumbnail))
                     {
@@ -1233,8 +1240,14 @@ public sealed class CatalogRefreshService : IDisposable
         return received;
     }
 
-    private async Task<string> TryDownloadThumbnailAsync(string url, string gameStagingDir, CancellationToken ct)
+    private async Task<string> TryRefreshCatalogThumbnailAsync(
+        string url,
+        string dataDir,
+        string gameId,
+        string? copyIntoGameDir,
+        CancellationToken ct)
     {
+        string tmpPath = string.Empty;
         try
         {
             byte[] bytes = await DownloadBytesBoundedAsync(url, MaxThumbnailBytes, ct).ConfigureAwait(false);
@@ -1243,29 +1256,65 @@ public sealed class CatalogRefreshService : IDisposable
                 return string.Empty;
             }
 
-            string ext = ".png";
-            if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+            // Atomically write <dataDir>\thumbnails\<slug>.png via .tmp swap so updated screenshots always propagate cleanly
+            string thumbsDir = HubStateStorage.GetThumbnailsDir(dataDir);
+            Directory.CreateDirectory(thumbsDir);
+            string finalThumbPath = HubStateStorage.GetThumbnailPath(dataDir, gameId);
+            tmpPath = finalThumbPath + ".tmp";
+
+            using (var fs = new FileStream(
+                tmpPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                16384,
+                FileOptions.Asynchronous | FileOptions.WriteThrough))
             {
-                string pathExt = Path.GetExtension(uri.AbsolutePath);
-                if (pathExt.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
-                    pathExt.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
-                    pathExt.Equals(".png", StringComparison.OrdinalIgnoreCase))
-                {
-                    ext = pathExt.ToLowerInvariant();
-                }
+                await fs.WriteAsync(bytes, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
             }
 
-            string fileName = "thumbnail" + ext;
-            string fullPath = Path.Combine(gameStagingDir, fileName);
-            await File.WriteAllBytesAsync(fullPath, bytes, ct).ConfigureAwait(false);
-            return fileName;
+            File.Move(tmpPath, finalThumbPath, overwrite: true);
+            tmpPath = string.Empty;
+
+            if (!string.IsNullOrWhiteSpace(copyIntoGameDir))
+            {
+                string ext = ".png";
+                if (Uri.TryCreate(url, UriKind.Absolute, out Uri? uri))
+                {
+                    string pathExt = Path.GetExtension(uri.AbsolutePath);
+                    if (pathExt.Equals(".jpg", StringComparison.OrdinalIgnoreCase) ||
+                        pathExt.Equals(".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                        pathExt.Equals(".png", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ext = pathExt.ToLowerInvariant();
+                    }
+                }
+
+                string fileName = "thumbnail" + ext;
+                string fullPath = Path.Combine(copyIntoGameDir, fileName);
+                await File.WriteAllBytesAsync(fullPath, bytes, ct).ConfigureAwait(false);
+                return fileName;
+            }
+
+            return Path.Combine(HubStateStorage.ThumbnailsFolderName, gameId + ".png").Replace('\\', '/');
         }
         catch (OperationCanceledException)
         {
+            if (!string.IsNullOrEmpty(tmpPath))
+            {
+                TryDeleteFile(tmpPath);
+            }
+
             throw;
         }
         catch
         {
+            if (!string.IsNullOrEmpty(tmpPath))
+            {
+                TryDeleteFile(tmpPath);
+            }
+
             return string.Empty;
         }
     }

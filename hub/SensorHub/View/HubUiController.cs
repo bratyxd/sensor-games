@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using BringEngine.Assets;
 using BringEngine.Core.Handles;
 using BringEngine.Core.Math;
 using BringEngine.Core.Memory;
@@ -27,6 +28,8 @@ public sealed unsafe class HubUiController
     private static readonly ColorF s_bgClear = new(0.05f, 0.07f, 0.13f, 1.0f);
     private static readonly ColorF s_topBarBg = new(0.08f, 0.12f, 0.21f, 0.98f);
     private static readonly ColorF s_cardBg = new(0.11f, 0.15f, 0.26f, 0.97f);
+    private static readonly ColorF s_thumbFrameBg = new(0.05f, 0.08f, 0.15f, 1.0f);
+    private static readonly ColorF s_thumbPlaceholderText = new(0.54f, 0.64f, 0.78f, 0.92f);
     private static readonly ColorF s_cardBorderAccent = new(0.22f, 0.78f, 0.98f, 1.0f);
     private static readonly ColorF s_btnPrimary = new(0.12f, 0.56f, 0.84f, 1.0f);
     private static readonly ColorF s_btnPrimaryHover = new(0.18f, 0.68f, 0.96f, 1.0f);
@@ -64,9 +67,9 @@ public sealed unsafe class HubUiController
             ref persistentArena,
             assets.WhiteTexture,
             defaultFont: assets.MainFont,
-            maxNodes: 512,
-            maxWidgets: 512,
-            frameTextBytes: 32768,
+            maxNodes: 1024,
+            maxWidgets: 1024,
+            frameTextBytes: 49152,
             uiLayerMask: LauncherLayerMask,
             baseOverlayOrder: 10);
 
@@ -321,10 +324,11 @@ public sealed unsafe class HubUiController
         }
         else
         {
-            float contentWidth = MathF.Max(600f, uiW - 64f);
-            int columns = contentWidth >= 1060f ? 3 : 2;
-            float gap = 18f;
-            float cardW = MathF.Floor((contentWidth - gap * (columns - 1)) / columns);
+            // Account for root padding (48px), scroll padding (8px), and UiSystem Grid's wrap check (gridX + gap + cw <= innerW)
+            float contentWidth = MathF.Max(600f, uiW - 58f);
+            float gap = 16f;
+            int columns = Math.Clamp((int)MathF.Floor((contentWidth + gap) / 380f), 2, 4);
+            float cardW = MathF.Floor((contentWidth - gap * columns) / columns);
 
             UiStyle grid = UiStyle.DefaultContainer();
             grid.Direction = UiLayoutDirection.Grid;
@@ -359,30 +363,125 @@ public sealed unsafe class HubUiController
         bool compatible = HubVersion.IsVersionAtLeast(HubVersion.Current, g.MinHubVersion);
         bool canPlay = healthy && compatible && !blockLaunching;
 
+        // 16:9 representative screenshot area inside a crisp rounded dark-slate frame (zero aspect distortion)
+        const float cardPad = 12f;
+        const float framePad = 2f;
+        float frameW = MathF.Max(160f, cardWidth - cardPad * 2f);
+        float imgW = MathF.Max(156f, frameW - framePad * 2f);
+        float imgH = MathF.Round(imgW * 9f / 16f);
+        float frameH = imgH + framePad * 2f;
+        float cardHeight = frameH + 168f; // ~377px at 1280x720 (3 columns), comfortably inside ScrollArea
+
         UiStyle card = UiStyle.DefaultPanel(s_cardBg);
         card.Direction = UiLayoutDirection.Column;
         card.Width = UiSize.Fixed(cardWidth);
-        card.Height = UiSize.Fixed(228f);
-        card.Padding = UiEdges.All(18f);
-        card.Gap = 10f;
+        card.Height = UiSize.Fixed(cardHeight);
+        card.Padding = UiEdges.All(cardPad);
+        card.Gap = 8f;
         card.AlignItems = UiAlign.Stretch;
         card.JustifyContent = UiJustify.SpaceBetween;
         ApplyRoundedShader(ref card, in assets, 12f);
         UiSystem.BeginContainer(ref _ui, StringId.Hash($"card_{g.Id}"), in card);
 
+        // 1. Representative 16:9 In-Game Screenshot Preview (or styled dark-slate placeholder)
+        UiStyle thumbFrame = UiStyle.DefaultPanel(s_thumbFrameBg);
+        thumbFrame.Direction = UiLayoutDirection.Column;
+        thumbFrame.Width = UiSize.Fixed(frameW);
+        thumbFrame.Height = UiSize.Fixed(frameH);
+        thumbFrame.Padding = UiEdges.All(framePad);
+        thumbFrame.Gap = 0f;
+        thumbFrame.AlignItems = UiAlign.Center;
+        thumbFrame.JustifyContent = UiJustify.Center;
+        thumbFrame.BlockPointer = 0;
+        if (assets.RoundedPanelShader.IsValid)
+        {
+            thumbFrame.CustomShader = assets.RoundedPanelShader;
+            thumbFrame.ShaderParams = new Vec4(8f, 1.5f, 0.16f, 0f);
+        }
+
+        UiSystem.BeginContainer(ref _ui, StringId.Hash($"card_thumb_frame_{g.Id}"), in thumbFrame);
+
+        HubThumbnailInfo thumb = HubThumbnailInfo.Invalid;
+        bool hasThumb = hub.ThumbnailCache != null && hub.ThumbnailCache.TryGetCached(g.Id, out thumb) && thumb.IsValid;
+        if (hasThumb)
+        {
+            float srcAspect = (float)thumb.Width / thumb.Height;
+            float boxAspect = imgW / imgH;
+            float drawW = imgW;
+            float drawH = imgH;
+            if (MathF.Abs(srcAspect - boxAspect) > 0.02f)
+            {
+                if (srcAspect > boxAspect)
+                {
+                    drawH = MathF.Max(1f, MathF.Round(imgW / srcAspect));
+                }
+                else
+                {
+                    drawW = MathF.Max(1f, MathF.Round(imgH * srcAspect));
+                }
+            }
+
+            var region = new SpriteRegionData
+            {
+                Name = StringId.Hash($"hub/thumb/{g.Id}"),
+                OwnerBundle = HubThumbnailCache.HubThumbnailBundleId,
+                AtlasTexture = thumb.Texture,
+                UvRect = new Vec4(0f, 0f, 1f, 1f),
+                PixelSize = new Vec2(thumb.Width, thumb.Height),
+                SliceBorders = Vec4.Zero,
+                Pivot = new Vec2(0.5f, 0.5f),
+                Valid = 1,
+            };
+
+            UiStyle imgStyle = UiStyle.DefaultContainer();
+            imgStyle.Padding = default;
+            imgStyle.Width = UiSize.Fixed(drawW);
+            imgStyle.Height = UiSize.Fixed(drawH);
+            imgStyle.BlockPointer = 0;
+            ApplyRoundedShader(ref imgStyle, in assets, 6f);
+            UiSystem.Image(ref _ui, StringId.Hash($"card_thumb_img_{g.Id}"), in region, in imgStyle, ColorF.White);
+        }
+        else
+        {
+            UiStyle phLbl = UiStyle.DefaultLabel(assets.MainFont, 0.34f, s_thumbPlaceholderText);
+            phLbl.TextAlignH = TextAlignmentH.Center;
+            phLbl.TextAlignV = TextAlignmentV.Middle;
+            UiSystem.Label(ref _ui, StringId.Hash($"card_thumb_ph_{g.Id}"), "NO PREVIEW YET", in phLbl, in world.Assets);
+        }
+
+        UiSystem.EndContainer(ref _ui);
+
+        // 2. Compact metadata section (Header + Version + 2-line Description)
+        UiStyle infoCol = UiStyle.DefaultContainer();
+        infoCol.Direction = UiLayoutDirection.Column;
+        infoCol.Width = UiSize.Percent(1f);
+        infoCol.Height = UiSize.Grow(1f);
+        infoCol.Padding = UiEdges.Symmetric(2f, 0f);
+        infoCol.Gap = 4f;
+        infoCol.AlignItems = UiAlign.Stretch;
+        UiSystem.BeginContainer(ref _ui, StringId.Hash($"card_info_{g.Id}"), in infoCol);
+
         // Header row: Name + status badge
         UiStyle hdr = UiStyle.DefaultContainer();
         hdr.Direction = UiLayoutDirection.Row;
         hdr.Width = UiSize.Percent(1f);
+        hdr.Height = UiSize.Fixed(28f);
         hdr.Padding = default;
         hdr.Gap = 8f;
         hdr.AlignItems = UiAlign.Center;
         hdr.JustifyContent = UiJustify.SpaceBetween;
         UiSystem.BeginContainer(ref _ui, StringId.Hash($"card_hdr_{g.Id}"), in hdr);
 
-        UiStyle nameStyle = UiStyle.DefaultLabel(assets.MainFont, 0.54f, ColorF.White);
+        string displayName = string.IsNullOrWhiteSpace(g.Name) ? g.Id : g.Name;
+        if (displayName.Length > 22)
+        {
+            displayName = displayName.Substring(0, 19).TrimEnd() + "...";
+        }
+
+        UiStyle nameStyle = UiStyle.DefaultLabel(assets.MainFont, 0.48f, ColorF.White);
         nameStyle.Width = UiSize.Grow(1f);
-        UiSystem.Label(ref _ui, StringId.Hash($"card_name_{g.Id}"), g.Name, in nameStyle, in world.Assets);
+        nameStyle.TextAlignV = TextAlignmentV.Middle;
+        UiSystem.Label(ref _ui, StringId.Hash($"card_name_{g.Id}"), displayName, in nameStyle, in world.Assets);
 
         string badgeText = !compatible
             ? $"HUB v{g.MinHubVersion}+"
@@ -397,44 +496,85 @@ public sealed unsafe class HubUiController
             : new ColorF(0.09f, 0.42f, 0.26f, 0.96f);
 
         UiStyle badge = UiStyle.DefaultPanel(badgeBg);
-        badge.Padding = UiEdges.Symmetric(10f, 4f);
+        badge.Padding = UiEdges.Symmetric(9f, 3f);
         badge.BlockPointer = 0;
         ApplyRoundedShader(ref badge, in assets, 6f);
         UiSystem.BeginContainer(ref _ui, StringId.Hash($"card_badge_{g.Id}"), in badge);
-        UiStyle bLbl = UiStyle.DefaultLabel(assets.MainFont, 0.30f, ColorF.White);
+        UiStyle bLbl = UiStyle.DefaultLabel(assets.MainFont, 0.27f, ColorF.White);
         UiSystem.Label(ref _ui, StringId.Hash($"card_badge_lbl_{g.Id}"), badgeText, in bLbl, in world.Assets);
         UiSystem.EndContainer(ref _ui);
 
         UiSystem.EndContainer(ref _ui);
 
-        // Version + description
-        UiStyle verLbl = UiStyle.DefaultLabel(assets.MainFont, 0.34f, s_cardBorderAccent);
+        // Version line
+        UiStyle verLbl = UiStyle.DefaultLabel(assets.MainFont, 0.30f, s_cardBorderAccent);
         UiSystem.Label(ref _ui, StringId.Hash($"card_ver_{g.Id}"), $"v{g.Version}  |  {g.Id}", in verLbl, in world.Assets);
 
-        string desc = string.IsNullOrWhiteSpace(g.Description) ? "Interactive-wall sensor game." : g.Description;
-        if (desc.Length > 130)
-        {
-            desc = desc.Substring(0, 127) + "...";
-        }
-
-        UiStyle descLbl = UiStyle.DefaultLabel(assets.MainFont, 0.35f, s_textMuted);
+        // Concise 2-line description (strictly word-clamped so text never overlaps PLAY button)
+        string desc = TruncateDescription(g.Description, maxChars: 86);
+        UiStyle descLbl = UiStyle.DefaultLabel(assets.MainFont, 0.31f, s_textMuted);
         descLbl.Width = UiSize.Percent(1f);
         descLbl.Height = UiSize.Grow(1f);
+        descLbl.LineSpacing = 1.12f;
         descLbl.WrapText = 1;
         UiSystem.Label(ref _ui, StringId.Hash($"card_desc_{g.Id}"), desc, in descLbl, in world.Assets);
 
-        // Play button
-        UiStyle playBtn = MakeButtonStyle(assets, s_btnPlay, s_btnPlayHover, cardWidth - 36f, 48f, disabled: !canPlay);
-        playBtn.Width = UiSize.Percent(1f);
+        UiSystem.EndContainer(ref _ui);
+
+        // 3. Full-width PLAY button (or crisp non-interactive status bar when disabled)
         string btnText = blockLaunching
             ? "REFRESHING..."
             : (!healthy ? "REFRESH REQUIRED" : (!compatible ? "UPDATE HUB" : "PLAY"));
-        if (UiSystem.Button(ref _ui, StringId.Hash($"btn_play_{g.Id}"), btnText, in playBtn, in world.Assets))
+        if (canPlay)
         {
-            hub.RequestLaunchGameById(g.Id);
+            UiStyle playBtn = MakeButtonStyle(assets, s_btnPlay, s_btnPlayHover, frameW, 42f, disabled: false);
+            playBtn.Width = UiSize.Percent(1f);
+            if (UiSystem.Button(ref _ui, StringId.Hash($"btn_play_{g.Id}"), btnText, in playBtn, in world.Assets))
+            {
+                hub.RequestLaunchGameById(g.Id);
+            }
+        }
+        else
+        {
+            UiStyle disabledBtn = UiStyle.DefaultPanel(new ColorF(0.18f, 0.23f, 0.34f, 0.94f));
+            disabledBtn.Direction = UiLayoutDirection.Row;
+            disabledBtn.Width = UiSize.Percent(1f);
+            disabledBtn.Height = UiSize.Fixed(42f);
+            disabledBtn.Padding = UiEdges.Symmetric(14f, 8f);
+            disabledBtn.AlignItems = UiAlign.Center;
+            disabledBtn.JustifyContent = UiJustify.Center;
+            disabledBtn.BlockPointer = 1;
+            ApplyRoundedShader(ref disabledBtn, in assets, 8f);
+            UiSystem.BeginContainer(ref _ui, StringId.Hash($"btn_play_disabled_{g.Id}"), in disabledBtn);
+            UiStyle disLbl = UiStyle.DefaultLabel(assets.MainFont, 0.38f, new ColorF(0.74f, 0.81f, 0.92f, 0.92f));
+            disLbl.TextAlignH = TextAlignmentH.Center;
+            disLbl.TextAlignV = TextAlignmentV.Middle;
+            UiSystem.Label(ref _ui, StringId.Hash($"btn_play_disabled_lbl_{g.Id}"), btnText, in disLbl, in world.Assets);
+            UiSystem.EndContainer(ref _ui);
         }
 
         UiSystem.EndContainer(ref _ui);
+    }
+
+    private static string TruncateDescription(string? description, int maxChars)
+    {
+        string text = string.IsNullOrWhiteSpace(description)
+            ? "Interactive-wall sensor game."
+            : description.Trim().Replace('\r', ' ').Replace('\n', ' ');
+
+        if (text.Length <= maxChars)
+        {
+            return text;
+        }
+
+        int cut = maxChars - 3;
+        int lastSpace = text.LastIndexOf(' ', cut);
+        if (lastSpace > cut / 2)
+        {
+            cut = lastSpace;
+        }
+
+        return text.Substring(0, cut).TrimEnd('.', ',', ';', ':', ' ') + "...";
     }
 
     private static UiStyle MakeButtonStyle(in HubAssets assets, ColorF bg, ColorF hover, float w, float h, bool disabled)

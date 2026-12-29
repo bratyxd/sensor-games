@@ -9,9 +9,12 @@ Input: a game description (the skill arguments or the user's message). Output: a
 deterministic Bring Engine **sensor-game plugin** created inside
 `D:\personal\games\sensor-games\games\<slug>\` from the shared template
 (`D:\personal\games\sensor-games\template\sensor-game-template\`), verified with `SimTests`
-and `SensorHub` headless + windowed playtests, exported via `scripts/export_game.ps1 -Game <slug>`
-into `<slug>-v<ver>.zip` + `catalog/manifest.json` + thumbnail, and ready to publish to
-`bratyxd/sensor-games` so remote `SensorHub` installations can fetch, verify, and play it.
+and `SensorHub` headless + windowed playtests, given a real `640x360` representative
+in-game gameplay screenshot captured via `scripts/capture_thumbnail.ps1 -Game <slug>` and
+visually verified via `read_file`, exported via `scripts/export_game.ps1 -Game <slug>` into
+`<slug>-v<ver>.zip` + `catalog/manifest.json` + `catalog/thumbnails/<slug>.png`, and ready to
+publish to `bratyxd/sensor-games` so remote `SensorHub` installations can fetch, verify, and
+play it.
 
 **Fixed local root (non-negotiable):** ALWAYS create, build, verify, and export every sensor
 game inside `D:\personal\games\sensor-games\games\<slug>\` — **regardless of the current
@@ -145,11 +148,15 @@ for interactive-wall sensor games:**
    `.png`/`.jpg`/`.bmp`/`.tga` textures in exported packages, 0 GC hot loop,
    `NativeMemoryTracker.LiveBytes == 0`, art/silhouette/audio polish, and multimodal visual
    inspection of real screenshots.
-8. **Hub Export & Catalog Publishing:** Register in `SensorGames.sln`, run
-   `scripts/export_game.ps1 -Game <slug>` (verifies zero loose textures, emits
-   `<slug>-v<ver>.zip` + SHA-256, updates `catalog/manifest.json` + thumbnail), verify inside
-   `SensorHub` (headless + windowed + interactive switch test), and publish via
-   `scripts/publish_game.ps1 -Game <slug>` (or PR/push to `bratyxd/sensor-games`).
+8. **Hub Export, Representative In-Game Thumbnail & Catalog Publishing:** Register in
+   `SensorGames.sln`, capture a real `640x360` (16:9) peak-action in-game gameplay screenshot
+   via `scripts/capture_thumbnail.ps1 -Game <slug>` and visually inspect
+   `games/<slug>/thumbnail.png` via `read_file` (NEVER a placeholder banner, drawn card, or
+   empty title screen), run `scripts/export_game.ps1 -Game <slug>` (verifies zero loose
+   textures, emits `<slug>-v<ver>.zip` + SHA-256, updates `catalog/manifest.json` +
+   `catalog/thumbnails/<slug>.png`), verify inside `SensorHub` (headless + windowed +
+   interactive switch test), and publish via `scripts/publish_game.ps1 -Game <slug>` (or
+   PR/push to `bratyxd/sensor-games`).
 
 ---
 
@@ -185,8 +192,9 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
    - Read `sdk/SensorGame.Sdk/` contract source files (`ISensorGamePlugin.cs`,
      `SensorGameManifest.cs`, `SensorGameHostContext.cs`, `WallCalibration.cs`,
      `WallHitTypes.cs`, `DiagnosticsFormatter.cs`, `PlaytestScript.cs`) AND inspect
-     `template/sensor-game-template/` and `scripts/export_game.ps1` so every symbol, field,
-     and CLI flag in `PLAN.md` is verified against the real workspace, not remembered.
+     `template/sensor-game-template/`, `scripts/capture_thumbnail.ps1`, and
+     `scripts/export_game.ps1` so every symbol, field, and CLI flag in `PLAN.md` is verified
+     against the real workspace, not remembered.
 4. **Scaffold from the shared template.** Pick a short kebab-case `<slug>` and `PascalCase`
    `<GameName>`:
    - Copy `D:\personal\games\sensor-games\template\sensor-game-template\` into
@@ -214,8 +222,10 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
 6. **Plan.** Write `games/<slug>/PLAN.md` (see *The plan* below). Commit `PLAN.md`.
 7. **Implement: hand `PLAN.md` to the `Neon high` implementer** (see *The implementer*). It
    builds the game feature by feature, creates/packs assets with `CREDITS.md`, authors
-   `playtest/round.json`, verifies `SimTests` + `SensorHub` playtests, and commits each
-   working feature cleanly.
+   `playtest/round.json` (including a peak-action `{ "cmd": "screenshot", "path": "thumbnail" }`
+   cue), captures & visually inspects `games/<slug>/thumbnail.png` via
+   `scripts/capture_thumbnail.ps1 -Game <slug>` + `read_file`, verifies `SimTests` +
+   `SensorHub` playtests, and commits each working feature cleanly.
 8. **Final gate, export & publish — run by you, not read from the implementer's report.**
    Verify every gate yourself inside `D:\personal\games\sensor-games`:
    - Every item from step 1 is implemented (or explicitly documented in `README.md` with the
@@ -245,6 +255,27 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
      nothing in the plugin opens a COM port or duplicates Hub settings/calibration/feedback UI.
    - Pack all bundles via `BringPacker` (`raw_assets/<bundle>` -> `bundles/<bundle>.bpack`,
      typically `raw_assets/main` -> `bundles/main.bpack`).
+   - **Representative In-Game Gameplay Screenshot (`games/<slug>/thumbnail.png`) — Mandatory
+     Before Export:**
+     - `SensorHub` displays each game's `thumbnail.png` as a prominent **16:9 preview image**
+       inside its Hub game card so players and staff can tell every game apart at a glance.
+     - **Strict Rule:** `games/<slug>/thumbnail.png` MUST be a **real, distinctive,
+       active-gameplay in-game screenshot (`640x360`, 16:9 PNG)** captured directly from the
+       running game — **NEVER** a static placeholder banner, synthetic drawn card, or empty
+       title screen!
+     - Confirm `games/<slug>/playtest/round.json` includes a
+       `{ "cmd": "screenshot", "path": "thumbnail" }` step at the single most visually
+       distinctive peak-action moment (rich active entities/targets on screen, vivid arena
+       backdrop, mid-action soft-ball hit splash/effect, readable HUD — NOT the blank startup
+       frame, empty title screen, or game-over screen).
+     - Run `powershell -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>`
+       (builds the game, launches `SensorHub --hidden --playtest-game games/<slug>
+       --capture-thumbnail games/<slug>/thumbnail.png` with Hub chrome hidden, executes
+       `playtest/round.json` to the screenshot cue, and saves a crisp `640x360` 16:9 PNG
+       directly to `games/<slug>/thumbnail.png`).
+     - **Visually inspect `games/<slug>/thumbnail.png` via `read_file`** yourself to confirm
+       it is bright, crisp, unmistakable, and free of overlap, clipping, or Hub chrome before
+       running `scripts/export_game.ps1 -Game <slug>`.
    - Run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game <slug>` and confirm:
      - `BringPacker --verify-no-loose-textures` passes with exit code 0 (ZERO loose
        `.png`/`.jpg`/`.jpeg`/`.bmp`/`.tga` textures inside `assets/`, `bundles/`, or the
@@ -253,7 +284,9 @@ building and passing checks (scoped commits like `feat(<slug>): ...`, `assets(<s
        ONLY `game.json`, `<GameName>.dll`, `assets/**`, and `bundles/**/*.bpack` (NO
        `BringEngine.dll`, `SensorGame.Sdk.dll`, `SDL3*.dll`, or loose images).
      - SHA-256 and size are written to `catalog/manifest.json`, and
-       `catalog/thumbnails/<slug>.png` renders crisply.
+       `catalog/thumbnails/<slug>.png` is copied directly from the verified `640x360`
+       active-gameplay screenshot `games/<slug>/thumbnail.png` for GitHub Pages and
+       `SensorHub` refresh.
    - Run `SensorHub --headless --playtest-game games/<slug>` (and also verify an extracted
      copy of `dist/games/<slug>-v<ver>.zip` passes `--headless --playtest-game <extracted-dir>`):
      passes all `sim:*` assertions, logs `Native leaks: 0 bytes (0 blocks)`, no `LinearArena
@@ -313,10 +346,15 @@ in order:
    - Source assets under `raw_assets/<bundle>/` (sprites, `.rig2d.json`, `.glb`, `.ttf`,
      `pack.json` with 9-slice borders & explicit `"atlas": false` overrides) -> compiled
      `bundles/<bundle>.bpack` with canonical packed asset keys (`<bundle-rel-no-ext>`).
-   - Catalog thumbnail (`games/<slug>/thumbnail.png` at game root matching `game.json`'s
-     `"thumbnail": "thumbnail.png"`, or `raw_assets/meta/thumbnail.png` — kept OUTSIDE
-     gameplay `assets/` so `scripts/export_game.ps1` copies it to
-     `catalog/thumbnails/<slug>.png` and never packs loose images inside the game zip!).
+   - **Representative In-Game Gameplay Thumbnail (`games/<slug>/thumbnail.png`):** MUST be a
+     **real, distinctive, active-gameplay `640x360` (16:9) in-game screenshot** captured from
+     the running game via `scripts/capture_thumbnail.ps1 -Game <slug>` using a peak-action
+     `{ "cmd": "screenshot", "path": "thumbnail" }` step in `playtest/round.json` and visually
+     verified via `read_file` — **NEVER** a static placeholder banner, synthetic drawn card, or
+     empty title screen! Stored at game root matching `game.json`'s `"thumbnail": "thumbnail.png"`
+     (kept OUTSIDE gameplay `assets/` so `scripts/export_game.ps1` copies it to
+     `catalog/thumbnails/<slug>.png` for GitHub Pages and `SensorHub` game-card display, and
+     never packs loose images inside the game zip!).
    - Every editor-openable authoring file under `assets/`:
      - `assets/scenes/*.blevel.json` (static stage, props, lights, cameras, colliders,
        `LevelMarkerData` markers; same/similar `"objects"` grouped under shared
@@ -368,10 +406,13 @@ in order:
 8. **Play-test (`playtest/round.json`).** Step-by-step deterministic wall-hit script using
    **ONLY** discrete `wall_hit (u, v)` steps for player interactions (proving zero keyboard/
    gamepad/hover/drag reliance!) covering: start screen -> throw at mode button -> hit active
-   target(s) including simultaneous multi-hit ticks -> miss feedback check -> screenshot
-   pairs 2 frames apart across hit & major event -> verify `input.RuntimeFlags.IsOverlayOpen`
-   pause (in `SimTests`) -> finish round -> restart round via Play Again wall target, with
-   exact `sim:*` and `engine:*` assertions.
+   target(s) including simultaneous multi-hit ticks -> **mandatory peak-action
+   `{ "cmd": "screenshot", "path": "thumbnail" }` cue** (rich active entities/targets on screen,
+   vivid arena backdrop, mid-action soft-ball hit splash/effect, readable HUD — NOT the blank
+   startup frame, empty title screen, or game-over screen) for `scripts/capture_thumbnail.ps1`
+   -> miss feedback check -> screenshot pairs 2 frames apart across hit & major event ->
+   verify `input.RuntimeFlags.IsOverlayOpen` pause (in `SimTests`) -> finish round -> restart
+   round via Play Again wall target, with exact `sim:*` and `engine:*` assertions.
 
 ---
 
@@ -387,7 +428,7 @@ Implement the interactive-wall sensor game planned in D:\personal\games\sensor-g
 - Engine SDK: <$sdk>. Read AGENTS.md, src/ShowcaseGame/AGENT_README.md, and relevant docs/agents/*.md first.
 - Sensor SDK: D:\personal\games\sensor-games\sdk\SensorGame.Sdk\. Read ISensorGamePlugin.cs, SensorGameHostContext.cs, SensorGameManifest.cs, WallCalibration.cs, WallHitTypes.cs, DiagnosticsFormatter.cs, and PlaytestScript.cs first. Grep real types/fields before writing code.
 - Rules: read <absolute path of this SKILL.md> in full. All sections are binding, along with $sdk/AGENTS.md wherever this skill is silent.
-- Build every feature in PLAN.md in order, committing inside D:\personal\games\sensor-games with specific `git add` paths after each working feature (never `git init` inside games/<slug>/). Verify `dotnet build`, `dotnet test games/<slug>/tests/SimTests/SimTests.csproj`, `BringPacker`, and `SensorHub --headless --playtest-game games/<slug>` at each feature; then add assets + CREDITS.md, thumbnail.png, and full playtest/round.json.
+- Build every feature in PLAN.md in order, committing inside D:\personal\games\sensor-games with specific `git add` paths after each working feature (never `git init` inside games/<slug>/). Verify `dotnet build`, `dotnet test games/<slug>/tests/SimTests/SimTests.csproj`, `BringPacker`, and `SensorHub --headless --playtest-game games/<slug>` at each feature; then add assets + CREDITS.md, full playtest/round.json (with a peak-action `{ "cmd": "screenshot", "path": "thumbnail" }` step), capture a real `640x360` (16:9) active-gameplay screenshot into `games/<slug>/thumbnail.png` via `powershell -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>` (NEVER a placeholder banner, synthetic drawn card, or empty title screen), and visually inspect `games/<slug>/thumbnail.png` via `read_file`.
 - Core product mandate (NON-NEGOTIABLE): 100% soft-ball-throw-ONLY gameplay via discrete `WallHitInput (u, v)` for children! Process EVERY hit in `input.Hits` every tick (never `break` on first hit), support 1–4+ simultaneous kids, use big bold `>= 18–26 cm` targets forgiving of `~0.2–0.5 s` ball flight time, immediate impact-point visual+audio feedback on BOTH hits and misses, child-height reach (`v ∈ [0.25, 0.92]` in `KindergartenMode`), visual-first zero-reading-wall UX, and ZERO keyboard/gamepad/mouse-hover/drag/double-tap/hold-to-charge player controls.
 - Never embed any personal email address or secret anywhere. Never open COM ports or duplicate Hub overlay/calibration/settings/feedback UI.
 - Ask nothing. Where PLAN.md is wrong or silent, decide and log the decision under "Deviations" at the end of PLAN.md.
@@ -715,9 +756,11 @@ from a real school wall can be reproduced locally in milliseconds without a phys
      `mouse_up`, `gamepad_down`/`gamepad_up`/`gamepad_axis`, `screenshot`, `assert_metric`
      (alias `expect`), and `print`.
    - Must exercise the full happy path: start/mode selection via `wall_hit`, landing hits,
-     missing a shot, capturing screenshot pairs 2 frames apart across a hit and a major
-     clear/explosion, reaching round end, asserting `sim:*` and `engine:*` metrics, and
-     restarting cleanly.
+     **triggering `{ "cmd": "screenshot", "path": "thumbnail" }` at the single most visually
+     distinctive peak-action gameplay moment** (used by `scripts/capture_thumbnail.ps1 -Game
+     <slug>` to capture the real `640x360` Hub card screenshot), missing a shot, capturing
+     screenshot pairs 2 frames apart across a hit and a major clear/explosion, reaching round
+     end, asserting `sim:*` and `engine:*` metrics, and restarting cleanly.
 6. **Zero-Leak `Shutdown(in SensorGameHostContext host)` Cleanup:**
    - Bring Engine's `AssetSystem.UnloadByBundle` frees Meshes, Textures, Materials, Fonts,
      glTFs, SpriteRegions, Animations, and Rig2D instances — **it does NOT auto-unload
@@ -739,19 +782,20 @@ D:\personal\games\sensor-games\
   scripts/
     get_sdk.ps1                          Fetches Bring Engine SDK (v0.26.0+) & writes .bring-sdk.props
     build_hub.ps1                        Builds & publishes self-contained single-file SensorHub into dist/hub/
-    export_game.ps1                      Builds plugin DLL, verifies 0 loose textures, zips to dist/games/ & updates catalog/manifest.json
+    capture_thumbnail.ps1                Builds plugin & runs SensorHub --hidden --playtest-game ... --capture-thumbnail to save a real 640x360 16:9 gameplay screenshot to games/<slug>/thumbnail.png
+    export_game.ps1                      Builds plugin DLL, verifies 0 loose textures, zips to dist/games/, copies thumbnail.png -> catalog/thumbnails/<slug>.png & updates catalog/manifest.json
     publish_game.ps1                     Runs export + SimTests, emits SHA256SUMS.txt & publishes GitHub Release game-<slug>-v<ver>
   sdk/SensorGame.Sdk/                    Shared plugin contract, WallPulse calibration/detector, diagnostics & playtest schema
   hub/SensorHub/                         Single-exe Bring Engine Hub host (owns COM3 RPLIDAR, overlay, catalog, Feedback)
   catalog/
     manifest.json                        Published game catalog (id, name, version, description, minHubVersion, author, tags, entryType, entryDll, expectedDllBytes, bundleFiles, sha256, sizeBytes, downloadUrl, thumbnailUrl, publishedAt)
-    thumbnails/                          Exported catalog card thumbnails (<slug>.png)
+    thumbnails/                          Exported 640x360 (16:9) representative in-game gameplay screenshots (<slug>.png) rendered in SensorHub game cards
   template/sensor-game-template/         Canonical starter template copied for every new game
   games/<slug>/                          <-- YOUR GAME LIVES HERE (never `git init` inside games/<slug>/)
     <GameName>.csproj                    Library DLL; <Private>false</Private> + <ExcludeAssets>runtime</ExcludeAssets> + <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
     <GameName>.bproj                     Optional BringEditor project manifest (not required in template scaffold; add if editing in BringEditor)
     game.json                            SensorGameManifest (id, name, version, entryType, minHubVersion, author, tags, thumbnail)
-    thumbnail.png                        480x270 (16:9) Hub catalog card image at game root (copied to catalog/thumbnails/<slug>.png; NEVER packed into game zip)
+    thumbnail.png                        MANDATORY 640x360 (16:9) real active-gameplay screenshot captured via scripts/capture_thumbnail.ps1 (copied to catalog/thumbnails/<slug>.png; NEVER a placeholder banner, drawn card, or empty title screen; NEVER packed into game zip)
     raw_assets/                          REQUIRED source media root (NEVER shipped in export zip; export_game.ps1 auto-packs every non-`meta`, non-`_` subdir):
       main/                              .png/.jpg/.glb/.rig2d.json/.ttf + pack.json (9-slice borders & standalone overrides)
     assets/                              REQUIRED authored runtime content (100% BringEditor-editable; ZERO loose PNG/JPGs; shipped):
@@ -771,7 +815,7 @@ D:\personal\games\sensor-games\
       SimTests.csproj                    Compiles ONLY tests/SimTests/*.cs + src/Simulation/**/*.cs (zero View!; xUnit + dotnet run)
       <GameName>SimTests.cs              Rules, overlay pause, Kindergarten bounds, ComputeStateHash determinism, 0-GC, 0-leak audits
     playtest/
-      round.json                         Deterministic wall_hit (u, v) round script with assert_metric & screenshots
+      round.json                         Deterministic wall_hit (u, v) round script with peak-action { "cmd": "screenshot", "path": "thumbnail" }, assert_metric & screenshots
     build/                               Local verification screenshots; ignored by git
     README.md  PLAN.md  CREDITS.md
 ```
@@ -962,11 +1006,42 @@ Retain ALL `bring-game` art quality and compression standards:
   - Address packed entries via canonical `<bundle-rel-no-ext>` keys (`FindSpriteRegion` for
     default atlased sprites, `FindTexture` ONLY for explicit `"atlas": false` standalone
     textures, `FindGltf`, `FindFont`, `Rig2DSystem.FindAsset`).
-  - Place the Hub catalog card thumbnail (`480x270` or 16:9 crisp bright game art showing the
-    title/action) at `games/<slug>/thumbnail.png` (matching `"thumbnail": "thumbnail.png"` in
-    `game.json`; `scripts/export_game.ps1` also accepts `raw_assets/meta/thumbnail.png` and
-    copies it to `catalog/thumbnails/<slug>.png`) — NEVER leave loose `.png`/`.jpg`/`.jpeg`/
-    `.bmp`/`.tga` files inside `games/<slug>/assets/`, `bundles/`, or `dist/games/<slug>-v<ver>.zip`!
+  - Keep `games/<slug>/thumbnail.png` strictly at game root (matching `"thumbnail":
+    "thumbnail.png"` in `game.json`) — NEVER leave loose `.png`/`.jpg`/`.jpeg`/`.bmp`/`.tga`
+    files inside `games/<slug>/assets/`, `bundles/`, or `dist/games/<slug>-v<ver>.zip`!
+
+### Representative In-Game Gameplay Screenshot (`games/<slug>/thumbnail.png`)
+
+- **Why this is mandatory:** `SensorHub` displays each game's `thumbnail.png` as a prominent
+  **16:9 preview image inside its Hub game card** so players, teachers, and staff can tell
+  every game apart at a glance (and `SensorHub` Refresh Games pulls the latest
+  `catalog/thumbnails/<slug>.png` from GitHub Pages automatically).
+- **Strict Rule (NON-NEGOTIABLE):** `games/<slug>/thumbnail.png` MUST be a **real,
+  distinctive, active-gameplay in-game screenshot (`640x360`, 16:9 PNG)** captured directly
+  from the running game — **NEVER** a static placeholder banner, synthetic drawn card,
+  AI-generated poster, or empty title/startup/game-over screen!
+- **How to capture & verify during development:**
+  1. **Place the peak-action screenshot cue in `games/<slug>/playtest/round.json`:** Add a
+     `{ "cmd": "screenshot", "path": "thumbnail" }` step at the single most visually
+     distinctive peak-action moment of active gameplay — rich active entities/targets on
+     screen, vivid arena backdrop, mid-action soft-ball hit splash/effect, and readable HUD
+     (**NOT** the blank startup frame, empty title screen, or game-over screen!).
+  2. **Capture directly from the running game:**
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>
+     ```
+     Under the hood this builds the game, launches
+     `SensorHub --hidden --playtest-game games/<slug> --capture-thumbnail games/<slug>/thumbnail.png`
+     with Hub chrome hidden (no corner `Menu (ESC)` pill or debug overlay), runs
+     `playtest/round.json` deterministically to the screenshot cue, and saves a crisp
+     **`640x360` (16:9) PNG** directly to `games/<slug>/thumbnail.png`.
+  3. **Visually inspect `games/<slug>/thumbnail.png` via `read_file`:** Confirm it is bright,
+     crisp, unmistakable at Hub card size, and free of overlap, clipping, or Hub chrome BEFORE
+     running `scripts/export_game.ps1 -Game <slug>` (which copies `games/<slug>/thumbnail.png`
+     to `catalog/thumbnails/<slug>.png` for GitHub Pages and `SensorHub` refresh). If the
+     captured frame looks too empty, dark, or early, adjust the
+     `{ "cmd": "screenshot", "path": "thumbnail" }` tick in `playtest/round.json` and
+     re-capture until it looks unmistakable!
 
 ---
 
@@ -993,39 +1068,57 @@ dotnet test "games/<slug>/tests/SimTests/SimTests.csproj" -c Release
 # 5. Build the plugin DLL cleanly (0 warnings; <Private>false</Private> + <ExcludeAssets>runtime</ExcludeAssets>)
 dotnet build "games/<slug>/<GameName>.csproj" -c Release
 
-# 6. Export game package: auto-packs non-meta/non-_ raw_assets/*, verifies ZERO loose textures,
-#    builds dist/games/<slug>-v<ver>.zip + dist/games/<slug>-v<ver>.sha256, copies thumbnail,
-#    and updates catalog/manifest.json
+# 6. Capture a real 640x360 (16:9) active-gameplay screenshot into games/<slug>/thumbnail.png
+#    (builds game + launches SensorHub --hidden --playtest-game games/<slug> --capture-thumbnail
+#    games/<slug>/thumbnail.png with Hub chrome hidden to the { "cmd": "screenshot", "path": "thumbnail" }
+#    cue in playtest/round.json) — then VISUALLY INSPECT games/<slug>/thumbnail.png via read_file!
+powershell -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>
+
+# 7. Export game package: auto-packs non-meta/non-_ raw_assets/*, verifies ZERO loose textures,
+#    builds dist/games/<slug>-v<ver>.zip + dist/games/<slug>-v<ver>.sha256, copies
+#    games/<slug>/thumbnail.png -> catalog/thumbnails/<slug>.png, and updates catalog/manifest.json
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game <slug>
 
-# 7. Verify inside SensorHub (headless playtest + windowed real-GPU screenshot playtest)
+# 8. Verify inside SensorHub (headless playtest + windowed real-GPU screenshot playtest)
 dotnet run --project hub/SensorHub/SensorHub.csproj -c Release -- --headless --playtest-game "games/<slug>"
 dotnet run --project hub/SensorHub/SensorHub.csproj -c Release -- --playtest-game "games/<slug>"
 # (Or capture live frames directly: --launch-game "games/<slug>" --windowed --frames 30 --screenshot "games/<slug>/build/shot.png")
 
-# 8. Publish to bratyxd/sensor-games (GitHub Release tag game-<slug>-v<ver> + SHA256SUMS.txt + catalog)
+# 9. Publish to bratyxd/sensor-games (GitHub Release tag game-<slug>-v<ver> + SHA256SUMS.txt + catalog)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game <slug> -DryRun
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game <slug>
 ```
 
 ### Verification Checklist Before Publish
 
+- **Representative In-Game Gameplay Thumbnail (`games/<slug>/thumbnail.png`) — Mandatory:**
+  `games/<slug>/playtest/round.json` has `{ "cmd": "screenshot", "path": "thumbnail" }` at the
+  most visually distinctive peak-action moment (rich active entities/targets, vivid arena
+  backdrop, mid-action soft-ball hit splash/effect, readable HUD — NOT blank startup, empty
+  title screen, or game-over). `scripts/capture_thumbnail.ps1 -Game <slug>` exits `0` with
+  `Native leaks: 0 bytes (0 blocks)` and writes a crisp `640x360` (16:9) PNG with Hub chrome
+  hidden. **Visually inspected via `read_file`** (NEVER a placeholder banner, synthetic drawn
+  card, or empty title screen; bright, crisp, unmistakable, free of overlap/clipping) BEFORE
+  `scripts/export_game.ps1 -Game <slug>`.
 - **Headless playtest (`--headless --playtest-game games/<slug>`):** Exits 0, passes every
   `sim:*` assertion, prints `Native leaks: 0 bytes (0 blocks)`, and produces no `LinearArena
   overflow`. Also verify extracting `dist/games/<slug>-v<ver>.zip` into a clean temp folder
   and running `--headless --playtest-game <extracted-dir>` passes with zero extra host DLLs.
 - **Windowed playtest (`--playtest-game games/<slug>` or `--launch-game games/<slug> --windowed --frames N --screenshot <png>`):**
   Exits 0, logs real `FPS`, `DRAWS`, `SETPASS`, `PASSES`, and `Native leaks: 0 bytes (0
-  blocks)`. **Open and visually inspect every captured PNG** (title/mode select, active
-  gameplay, 2-frame hit feedback pair, major event/clear pair, round summary).
+  blocks)`. **Open and visually inspect every captured PNG via `read_file`** (including
+  `games/<slug>/thumbnail.png`, title/mode select, active gameplay, 2-frame hit feedback pair,
+  major event/clear pair, and round summary).
 - **Local Hub Interactive Check:** Launch `SensorHub` (or published `dist/hub/SensorHub-v<ver>-win-x64/SensorHub.exe` built via `scripts/build_hub.ps1`), confirm `<slug>` renders in
-  the game catalog with its thumbnail, launch the game, fire hits (Mouse Test Click or LiDAR),
+  the game catalog card with its crisp 16:9 real in-game gameplay screenshot thumbnail (zero
+  stretching, clipping, or text overlap), launch the game, fire hits (Mouse Test Click or LiDAR),
   open the Hub ESC overlay (`--open-settings` / `ESC` — verify gameplay pauses & ignores hits),
   close overlay, return to Hub, and relaunch the game (confirm clean reset and 0 native leaks).
-- **Catalog Export Sanity:** Confirm `catalog/manifest.json` contains the updated `<slug>`
-  entry (`id`, `name`, `version`, `description`, `minHubVersion`, `author`, `tags`,
-  `entryType`, `entryDll`, `expectedDllBytes`, `bundleFiles`, `sha256`, `sizeBytes`,
-  `downloadUrl`, `thumbnailUrl`, `publishedAt`) and `dist/games/<slug>-v<ver>.zip` contains
+- **Catalog Export Sanity:** Confirm `catalog/thumbnails/<slug>.png` matches the verified
+  `640x360` `games/<slug>/thumbnail.png` byte-for-byte, `catalog/manifest.json` contains the
+  updated `<slug>` entry (`id`, `name`, `version`, `description`, `minHubVersion`, `author`,
+  `tags`, `entryType`, `entryDll`, `expectedDllBytes`, `bundleFiles`, `sha256`, `sizeBytes`,
+  `downloadUrl`, `thumbnailUrl`, `publishedAt`), and `dist/games/<slug>-v<ver>.zip` contains
   ONLY `game.json`, `<GameName>.dll`, `assets/**` (zero loose textures), and
   `bundles/**/*.bpack`.
 - If a real display/GPU is unavailable on the current machine, state explicitly what could not
@@ -1074,6 +1167,7 @@ The single git repository is `D:\personal\games\sensor-games`. NEVER run `git in
 | Putting gameplay rules in `src/View/` or using `Random.Shared`/`DateTime.Now`/`MathF` in sim | Keep all rules in `src/Simulation/` with `Fix32`/`DetMath`/`DetRng`, verified by `tests/SimTests/SimTests.csproj` |
 | Animating HUD/menu/world text or shaking the projected wall on every ball hit | Keep text strictly static (`TextAnimFlags.None`) unless requested; keep camera trauma rare and subtle (`0.10f–0.20f` on major impacts only) |
 | Missing impact feedback on misses | Always spawn an instant visual/audio friendly ripple/spark + soft thud right at `(canvasX, canvasY)` on missed throws so children feel the wall react to every ball |
-| Shipping loose `.png`/`.jpg`/`.bmp`/`.tga` files inside `assets/` or `dist/games/<slug>-v<ver>.zip` | Keep source media in `raw_assets/<bundle>/` (and catalog thumbnail at `games/<slug>/thumbnail.png` or `raw_assets/meta/`), pack with `BringPacker` into `bundles/<bundle>.bpack`, and verify via `export_game.ps1` (`--verify-no-loose-textures`) |
+| Using a placeholder banner, synthetic drawn card, or empty title/startup/game-over screen for `games/<slug>/thumbnail.png` (or skipping `capture_thumbnail.ps1` / `read_file` inspection) | `games/<slug>/thumbnail.png` MUST be a real, distinctive, peak-action `640x360` (16:9) active-gameplay screenshot captured from the running game: put `{ "cmd": "screenshot", "path": "thumbnail" }` at the peak-action moment in `playtest/round.json`, run `powershell -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>`, and visually inspect `games/<slug>/thumbnail.png` via `read_file` before `scripts/export_game.ps1` |
+| Shipping loose `.png`/`.jpg`/`.bmp`/`.tga` files inside `assets/` or `dist/games/<slug>-v<ver>.zip` | Keep source media in `raw_assets/<bundle>/` (and the captured `640x360` gameplay screenshot at `games/<slug>/thumbnail.png`), pack with `BringPacker` into `bundles/<bundle>.bpack`, and verify via `export_game.ps1` (`--verify-no-loose-textures`) |
 | Hardcoding static scenes/UI in C# or leaving `.blevel.json` `"objects"` flat | Author `.blevel.json`/`.ui.json`/`.look.json`/`.vfx.json` under `assets/` (adding optional `<GameName>.bproj` if editing in `BringEditor`), and group scene `"objects"` under identity `"kind": "Empty"` parents via `"parentIndex"` |
-| Skipping `export_game.ps1`, windowed `SensorHub --playtest-game`, or screenshot inspection | Always run the full Final Gate yourself, open every screenshot, and verify `DRAWS`/`SETPASS`, 0 leaks, and `catalog/manifest.json` before reporting done |
+| Skipping `capture_thumbnail.ps1`, `export_game.ps1`, windowed `SensorHub --playtest-game`, or `read_file` screenshot inspection | Always run the full Final Gate yourself, capture & visually inspect `games/<slug>/thumbnail.png` plus every playtest screenshot via `read_file`, and verify `DRAWS`/`SETPASS`, 0 leaks, `catalog/thumbnails/<slug>.png`, and `catalog/manifest.json` before reporting done |

@@ -149,7 +149,11 @@ public sealed unsafe class HubRuntimeState
 
     public GamePluginHost PluginHost { get; }
 
+    public HubThumbnailCache? ThumbnailCache { get; set; }
+
     public HubScreenMode ScreenMode { get; set; } = HubScreenMode.Launcher;
+
+    public bool HideHubChrome { get; set; }
 
     public bool OverlayOpen { get; set; }
 

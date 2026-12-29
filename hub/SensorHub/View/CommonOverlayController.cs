@@ -162,12 +162,15 @@ public sealed unsafe class CommonOverlayController
         in InputState uiInput,
         float deltaTime,
         float windowWidth,
-        float windowHeight)
+        float windowHeight,
+        bool hideHubChrome = false)
     {
         if (!_initialized)
         {
             return;
         }
+
+        bool suppressChrome = hideHubChrome || hub.HideHubChrome;
 
         UiSystem.ComputeScaledViewport(
             1280f, 720f, windowWidth, windowHeight, UiScaleMode.Expand, 0.5f,
@@ -175,9 +178,16 @@ public sealed unsafe class CommonOverlayController
         CameraSystem.SyncOrthographicUI(ref world.Cameras, _camera, uiW, uiH);
 
         // 1. Update Debug Overlay (3x3 crosshairs + live hit rings + LiDAR scan dots)
-        SyncDebugSprites(ref world, hub, uiW, uiH);
+        SyncDebugSprites(ref world, hub, uiW, uiH, suppressChrome);
 
         // 2. Render permanent Overlay UI on higher-DepthOrder camera (110) so zero background SDF text bleeds through!
+        if (suppressChrome)
+        {
+            hub.WantsOsTextInput = false;
+            UiSystem.ClearWorldPool(ref _ui, ref world);
+            return;
+        }
+
         UiSystem.BeginFrame(ref _ui, in uiInput, uiW, uiH, deltaTime, windowWidth, windowHeight);
 
         RefreshProgressSnapshot refreshSnap = hub.RefreshService.GetSnapshot();
@@ -628,10 +638,10 @@ public sealed unsafe class CommonOverlayController
         UiSystem.EndContainer(ref _ui);
     }
 
-    private void SyncDebugSprites(ref EngineWorld world, HubRuntimeState hub, float uiW, float uiH)
+    private void SyncDebugSprites(ref EngineWorld world, HubRuntimeState hub, float uiW, float uiH, bool suppressChrome)
     {
-        bool showCrosshairs = hub.Settings.ShowCrosshairs || hub.Settings.DebugOverlayEnabled;
-        bool showRingsAndDots = hub.Settings.DebugOverlayEnabled;
+        bool showCrosshairs = !suppressChrome && (hub.Settings.ShowCrosshairs || hub.Settings.DebugOverlayEnabled);
+        bool showRingsAndDots = !suppressChrome && hub.Settings.DebugOverlayEnabled;
 
         // 3x3 Crosshair grid
         int cIdx = 0;

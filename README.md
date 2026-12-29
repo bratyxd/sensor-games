@@ -61,6 +61,7 @@ Common `SensorHub` CLI options:
 | `--feedback-url <url>` | Override Feedback Worker base URL (also supports `SENSOR_HUB_FEEDBACK_URL` env var) |
 | `--verify-startup` | Run fast offline startup check, print elapsed ms & JSON summary, and exit |
 | `--playtest-game <slug-or-dir>` | Execute `playtest/round.json` (or `--playtest <script>`), assert metrics, print diagnostics, verify 0 native leaks |
+| `--capture-thumbnail <png>` | Capture a clean 16:9 in-game gameplay screenshot (with Hub chrome hidden) at the playtest `"screenshot"` cue (`--thumb-width 640 --thumb-height 360`) |
 | `--launch-game <slug-or-dir>` | Boot directly into the specified game plugin |
 | `--open-settings` / `--open-feedback` / `--demo-refresh` | Open Settings overlay, Feedback modal, or demo blocking Refresh modal on launch |
 | `--frames N --screenshot <png>` | Render `N` frames and save a screenshot PNG, then exit |
@@ -113,17 +114,25 @@ The skill scaffolds under `games/<slug>/` from `template/sensor-game-template/`,
    ```powershell
    dotnet sln SensorGames.sln add games/<slug>/<GameName>.csproj games/<slug>/tests/SimTests/SimTests.csproj
    ```
-5. Place source art/textures in `games/<slug>/raw_assets/<bundle>/` (never loose `.png`/`.jpg` in `assets/` or `bundles/`), place a 16:9 card thumbnail at `games/<slug>/thumbnail.png`, and add deterministic assertions in `games/<slug>/playtest/round.json`.
+5. Place source art/textures in `games/<slug>/raw_assets/<bundle>/` (never loose `.png`/`.jpg` in `assets/` or `bundles/`), add deterministic assertions plus a peak-action `{ "cmd": "screenshot", "path": "thumbnail" }` cue in `games/<slug>/playtest/round.json`, and capture a real 16:9 in-game card thumbnail (`games/<slug>/thumbnail.png`) rendered directly inside `SensorHub` game cards:
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game <slug>
+   # Also supports capturing the canonical starter template:
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game template
+   ```
 
 ---
 
 ## 5. Exporting & Publishing a Game
 
-### Export Locally
+### Capture In-Game Thumbnail & Export Locally
 
-Packs `raw_assets/` into `bundles/*.bpack` via `BringPacker`, enforces **zero loose textures** in `assets/` and `bundles/`, compiles Release plugin DLL, stages a minimal plugin package, builds deterministic `dist/games/<slug>-v<ver>.zip` + `.sha256`, copies `catalog/thumbnails/<slug>.png`, and updates `catalog/manifest.json`:
+First capture (or refresh) the game's representative 640x360 16:9 active-gameplay screenshot (`games/<slug>/thumbnail.png`) directly from the running game via `scripts/capture_thumbnail.ps1` and inspect it visually.
+
+Then run `scripts/export_game.ps1` to pack `raw_assets/` into `bundles/*.bpack` via `BringPacker`, enforce **zero loose textures** in `assets/` and `bundles/`, compile the Release plugin DLL, stage a minimal plugin package, build deterministic `dist/games/<slug>-v<ver>.zip` + `.sha256`, copy `games/<slug>/thumbnail.png` to `catalog/thumbnails/<slug>.png` (displayed inside `SensorHub` game cards), and update `catalog/manifest.json`:
 
 ```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game target-pop
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game target-pop
 ```
 

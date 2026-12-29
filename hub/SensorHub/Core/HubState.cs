@@ -237,6 +237,7 @@ public static class HubStateStorage
     public const string StateFileName = "hub_state.json";
     public const string RefreshLockFileName = "refresh.lock";
     public const string GamesFolderName = "games";
+    public const string ThumbnailsFolderName = "thumbnails";
     public const string TmpFolderName = "_tmp";
     public const string StagingFolderName = "_staging";
     public const string OldSuffix = ".old";
@@ -251,6 +252,10 @@ public static class HubStateStorage
     public static string GetLogsDir(string dataDir) => Path.Combine(dataDir, LogsFolderName);
 
     public static string GetGamesRootDir(string dataDir) => Path.Combine(dataDir, GamesFolderName);
+
+    public static string GetThumbnailsDir(string dataDir) => Path.Combine(dataDir, ThumbnailsFolderName);
+
+    public static string GetThumbnailPath(string dataDir, string gameId) => Path.Combine(GetThumbnailsDir(dataDir), gameId + ".png");
 
     public static string GetGameDir(string dataDir, string gameId) => Path.Combine(GetGamesRootDir(dataDir), gameId);
 

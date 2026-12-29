@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-29T21:11:56Z",
+  "generatedAt": "2026-12-29T21:26:02Z",
   "hub": {
     "version": "0.1.0",
-    "sha256": "a4830e8ca822be0864c8b77f4f57bb528c5205e2562c77c30681c3498cd66026",
-    "sizeBytes": 49059320,
+    "sha256": "039306054621d3640c41645296406bc66c7a655ebb1547a55c807f9a088f6f98",
+    "sizeBytes": 49095883,
     "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/hub-v0.1.0/sensor-hub-v0.1.0-win-x64.zip",
     "releaseNotesUrl": "https://github.com/bratyxd/sensor-games/releases/tag/hub-v0.1.0",
-    "publishedAt": "2026-12-29T21:11:56Z"
+    "publishedAt": "2026-12-29T21:26:02Z"
   },
   "games": [
     {
@@ -22,11 +22,11 @@
       "entryDll": "TargetPop.dll",
       "expectedDllBytes": 51712,
       "bundleFiles": ["bundles/main.bpack"],
-      "sha256": "99b0cdb562da8cf883a0fe6912e5cd7a20d1fa219cb46ae14ea5fcfe39390b2a",
-      "sizeBytes": 281630,
+      "sha256": "279231e40621f8101c18f112e9df6538e1ad0886a115293b9ca3077bde0c432e",
+      "sizeBytes": 281629,
       "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/game-target-pop-v0.1.0/target-pop-v0.1.0.zip",
       "thumbnailUrl": "https://bratyxd.github.io/sensor-games/thumbnails/target-pop.png",
-      "publishedAt": "2026-12-29T20:59:07Z"
+      "publishedAt": "2026-12-29T21:25:37Z"
     }
   ]
 }

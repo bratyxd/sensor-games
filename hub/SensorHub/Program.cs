@@ -42,6 +42,9 @@ internal sealed class HubCliOptions
     public string? LaunchGame;
     public int MaxFrames = -1;
     public string? ScreenshotPath;
+    public string? CaptureThumbnailPath;
+    public int ThumbWidth = 640;
+    public int ThumbHeight = 360;
 
     public static HubCliOptions Parse(string[] args)
     {
@@ -64,6 +67,9 @@ internal sealed class HubCliOptions
             else if (a == "--launch-game" && i + 1 < args.Length) { opts.LaunchGame = args[++i]; }
             else if (a == "--frames" && i + 1 < args.Length) { int.TryParse(args[++i], out opts.MaxFrames); }
             else if (a == "--screenshot" && i + 1 < args.Length) { opts.ScreenshotPath = args[++i]; }
+            else if (a == "--capture-thumbnail" && i + 1 < args.Length) { opts.CaptureThumbnailPath = args[++i]; }
+            else if (a == "--thumb-width" && i + 1 < args.Length && int.TryParse(args[++i], out int tw)) { opts.ThumbWidth = Math.Clamp(tw, 64, 3840); }
+            else if (a == "--thumb-height" && i + 1 < args.Length && int.TryParse(args[++i], out int th)) { opts.ThumbHeight = Math.Clamp(th, 36, 2160); }
         }
 
         return opts;
@@ -190,6 +196,16 @@ public static unsafe class Program
         if (Directory.Exists(repoLocal))
         {
             return Path.GetFullPath(repoLocal);
+        }
+
+        if (string.Equals(slugOrDir, "template", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(slugOrDir, "sensor-game-template", StringComparison.OrdinalIgnoreCase))
+        {
+            string templateDir = Path.Combine("template", "sensor-game-template");
+            if (Directory.Exists(templateDir))
+            {
+                return Path.GetFullPath(templateDir);
+            }
         }
 
         return null;
@@ -370,7 +386,14 @@ public static unsafe class Program
             return 1;
         }
 
-        Console.WriteLine($"[SensorHub Playtest] game='{gameDir}', script='{scriptPath}', headless={opts.Headless}");
+        bool captureThumbnailMode = !string.IsNullOrWhiteSpace(opts.CaptureThumbnailPath);
+        bool effectiveHeadless = opts.Headless && !captureThumbnailMode;
+        bool effectiveHidden = opts.Hidden || captureThumbnailMode;
+
+        Console.WriteLine(
+            captureThumbnailMode
+                ? $"[SensorHub CaptureThumbnail] game='{gameDir}', script='{scriptPath}', out='{opts.CaptureThumbnailPath}', size={opts.ThumbWidth}x{opts.ThumbHeight}"
+                : $"[SensorHub Playtest] game='{gameDir}', script='{scriptPath}', headless={effectiveHeadless}");
         NativeMemoryTracker.ResetStatsForTest();
 
         int failures = 0;
@@ -403,9 +426,9 @@ public static unsafe class Program
         *world = EngineWorld.Create(ref engAlloc.Persistent, maxEntities: 8192, maxParticles: 8192);
 
         FrameProfiler* profiler = engAlloc.Persistent.Alloc<FrameProfiler>(1, 64);
-        *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: !opts.Headless);
+        *profiler = FrameProfiler.Create(ref engAlloc.Persistent, enabled: true, measureGpuWithFence: !effectiveHeadless);
 
-        bool renderEnabled = !opts.Headless;
+        bool renderEnabled = !effectiveHeadless;
         PlatformWindow window = default;
         GpuContext* gpu = null;
         EnginePipelineState* pipeline = null;
@@ -413,10 +436,10 @@ public static unsafe class Program
         if (renderEnabled)
         {
             window = PlatformSystem.InitWindow(
-                "SensorHub Playtest",
+                captureThumbnailMode ? "SensorHub Capture Thumbnail" : "SensorHub Playtest",
                 DefaultWindowWidth,
                 DefaultWindowHeight,
-                hidden: opts.Hidden,
+                hidden: effectiveHidden,
                 mode: WindowMode.Windowed,
                 log: log);
 
@@ -424,7 +447,7 @@ public static unsafe class Program
             GpuSystem.Init(gpu, window.Window, ref engAlloc.Persistent, ref world->Assets, debugMode: false, log: log);
             ShaderSystem.CompileBuiltinShaders(ref *gpu, log: log);
             ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world->Assets);
-            if (opts.Hidden)
+            if (effectiveHidden)
             {
                 GpuSystem.EnsureCaptureTarget(ref *gpu, (uint)window.PixelWidth, (uint)window.PixelHeight);
             }
@@ -441,7 +464,7 @@ public static unsafe class Program
             Audio = audio,
             Log = log,
             Profiler = profiler,
-            IsHeadless = (byte)(opts.Headless ? 1 : 0),
+            IsHeadless = (byte)(effectiveHeadless ? 1 : 0),
         };
 
         WindowState* winState = engAlloc.Persistent.Alloc<WindowState>(1, 64);
@@ -454,6 +477,7 @@ public static unsafe class Program
         var hub = new HubRuntimeState(
             dataDir, logFilePath, settings, hubState, startupReport,
             catalogUrl, feedbackUrl, feedbackAppId, refreshSvc, feedbackSvc, pluginHost);
+        hub.HideHubChrome = captureThumbnailMode;
         hub.LidarDetector = LidarDetectorState.Create(ref engAlloc.Persistent);
 
         SceneLighting lighting = SceneLighting.Default;
@@ -461,7 +485,7 @@ public static unsafe class Program
         ColorF clearCol = new ColorF(0.05f, 0.07f, 0.13f, 1.0f);
 
         SensorGameHostContext hostTemplate = BuildBaseHostContext(
-            engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: opts.Headless);
+            engCtx, winState, &lighting, &postFx, &clearCol, hub, headless: effectiveHeadless);
 
         HubAssets hubAssets = default;
         var launcherUi = new HubUiController();
@@ -548,7 +572,24 @@ public static unsafe class Program
                 float scaleX = vpW / 1280f;
                 float scaleY = vpH / 720f;
 
-                for (int i = 0; i < script.StepCount; i++)
+                bool hasExplicitThumbnailCue = false;
+                if (captureThumbnailMode)
+                {
+                    for (int s = 0; s < script.StepCount; s++)
+                    {
+                        if (script.Steps[s].Kind == PlaytestCmdKind.Screenshot &&
+                            IsThumbnailCuePath(script.Steps[s].Path.ToString()))
+                        {
+                            hasExplicitThumbnailCue = true;
+                            break;
+                        }
+                    }
+                }
+
+                bool capturedThumbnail = false;
+                bool stopAfterThumbnail = false;
+
+                for (int i = 0; i < script.StepCount && !stopAfterThumbnail; i++)
                 {
                     ref readonly PlaytestStep st = ref script.Steps[i];
                     switch (st.Kind)
@@ -564,14 +605,14 @@ public static unsafe class Program
                             for (int f = 0; f < st.Ticks; f++)
                             {
                                 StepPlaytestTick(
-                                    renderEnabled, opts.Hidden, ref window, gpu, ref engAlloc, pipeline,
+                                    renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
                                     profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
                                     ref frameInput, in held, ref osDiscard, ReadOnlySpan<WallHitInput>.Empty, ref tick, log);
                             }
 
                             held.SetKey(st.Key, false);
                             StepPlaytestTick(
-                                renderEnabled, opts.Hidden, ref window, gpu, ref engAlloc, pipeline,
+                                renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
                                 profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
                                 ref frameInput, in held, ref osDiscard, ReadOnlySpan<WallHitInput>.Empty, ref tick, log);
                             break;
@@ -599,7 +640,7 @@ public static unsafe class Program
                             Span<WallHitInput> oneHit = stackalloc WallHitInput[1];
                             oneHit[0] = PlaytestScriptSystem.ToWallHit(in st, tick);
                             StepPlaytestTick(
-                                renderEnabled, opts.Hidden, ref window, gpu, ref engAlloc, pipeline,
+                                renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
                                 profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
                                 ref frameInput, in held, ref osDiscard, oneHit, ref tick, log);
                             break;
@@ -609,18 +650,61 @@ public static unsafe class Program
                             for (int f = 0; f < st.Ticks; f++)
                             {
                                 StepPlaytestTick(
-                                    renderEnabled, opts.Hidden, ref window, gpu, ref engAlloc, pipeline,
+                                    renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
                                     profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
                                     ref frameInput, in held, ref osDiscard, ReadOnlySpan<WallHitInput>.Empty, ref tick, log);
                             }
 
                             break;
                         case PlaytestCmdKind.Screenshot:
-                            if (renderEnabled && gpu != null && pipeline != null)
+                        {
+                            string shotPath = st.Path.ToString();
+                            if (captureThumbnailMode)
                             {
-                                string shotPath = st.Path.ToString();
-                                CaptureLatestPacketToPng(pipeline, gpu, (uint)window.PixelWidth, (uint)window.PixelHeight, shotPath);
-                                Console.WriteLine($"  [screenshot] {shotPath}");
+                                bool shouldCaptureHere = !capturedThumbnail && (!hasExplicitThumbnailCue || IsThumbnailCuePath(shotPath));
+                                if (shouldCaptureHere && renderEnabled && gpu != null && pipeline != null)
+                                {
+                                    if (pipeline->HasRenderablePacket == 0)
+                                    {
+                                        StepPlaytestTick(
+                                            renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
+                                            profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
+                                            ref frameInput, in held, ref osDiscard, ReadOnlySpan<WallHitInput>.Empty, ref tick, log);
+                                    }
+
+                                    if (CaptureLatestPacketToResizedPng(
+                                            pipeline,
+                                            gpu,
+                                            (uint)window.PixelWidth,
+                                            (uint)window.PixelHeight,
+                                            opts.CaptureThumbnailPath!,
+                                            opts.ThumbWidth,
+                                            opts.ThumbHeight))
+                                    {
+                                        capturedThumbnail = true;
+                                        stopAfterThumbnail = true;
+                                        Console.WriteLine($"  [thumbnail] Captured {opts.ThumbWidth}x{opts.ThumbHeight} PNG -> {opts.CaptureThumbnailPath}");
+                                    }
+                                    else
+                                    {
+                                        Console.WriteLine($"  [CaptureThumbnail FAIL] Could not capture GPU framebuffer to '{opts.CaptureThumbnailPath}'.");
+                                        failures++;
+                                        stopAfterThumbnail = true;
+                                    }
+                                }
+                            }
+                            else if (renderEnabled && gpu != null && pipeline != null)
+                            {
+                                if (string.IsNullOrWhiteSpace(shotPath) ||
+                                    string.Equals(shotPath.Trim(), "thumbnail", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    Console.WriteLine($"  [skip cue] screenshot '{shotPath}' (pass --capture-thumbnail <output.png> to export)");
+                                }
+                                else
+                                {
+                                    CaptureLatestPacketToPng(pipeline, gpu, (uint)window.PixelWidth, (uint)window.PixelHeight, shotPath);
+                                    Console.WriteLine($"  [screenshot] {shotPath}");
+                                }
                             }
                             else
                             {
@@ -628,13 +712,15 @@ public static unsafe class Program
                             }
 
                             break;
+                        }
+
                         case PlaytestCmdKind.PrintMetric:
                         {
                             ISensorGamePlugin? p = pluginHost.UnsafeGetPluginForPlaytest();
                             if (p != null)
                             {
                                 RenderStats stats = gpu != null ? gpu->LastFrameStats : emptyStats;
-                                Console.WriteLine($"  {PlaytestScriptSystem.FormatMetric(in st.Field, p, in stats, opts.Headless)}");
+                                Console.WriteLine($"  {PlaytestScriptSystem.FormatMetric(in st.Field, p, in stats, effectiveHeadless)}");
                             }
 
                             break;
@@ -651,7 +737,7 @@ public static unsafe class Program
                             else
                             {
                                 RenderStats stats = gpu != null ? gpu->LastFrameStats : emptyStats;
-                                bool ok = PlaytestScriptSystem.EvaluateAssertion(in st, p, in stats, opts.Headless, out string msg);
+                                bool ok = PlaytestScriptSystem.EvaluateAssertion(in st, p, in stats, effectiveHeadless, out string msg);
                                 Console.WriteLine($"  {msg}");
                                 if (!ok)
                                 {
@@ -668,6 +754,44 @@ public static unsafe class Program
                         Console.WriteLine($"  [FAIL] Plugin faulted: {pluginHost.LastError}");
                         failures++;
                         break;
+                    }
+                }
+
+                // Fallback capture at end of script if --capture-thumbnail was requested and no screenshot step existed
+                if (captureThumbnailMode && !capturedThumbnail && !pluginHost.IsFaulted && failures == 0)
+                {
+                    if (renderEnabled && gpu != null && pipeline != null)
+                    {
+                        if (pipeline->HasRenderablePacket == 0)
+                        {
+                            StepPlaytestTick(
+                                renderEnabled, effectiveHidden, ref window, gpu, ref engAlloc, pipeline,
+                                profiler, logicCtx, in builtinShaders, pluginHost, hub, ref hostTemplate,
+                                ref frameInput, in held, ref osDiscard, ReadOnlySpan<WallHitInput>.Empty, ref tick, log);
+                        }
+
+                        if (CaptureLatestPacketToResizedPng(
+                                pipeline,
+                                gpu,
+                                (uint)window.PixelWidth,
+                                (uint)window.PixelHeight,
+                                opts.CaptureThumbnailPath!,
+                                opts.ThumbWidth,
+                                opts.ThumbHeight))
+                        {
+                            capturedThumbnail = true;
+                            Console.WriteLine($"  [thumbnail] Captured end-of-script {opts.ThumbWidth}x{opts.ThumbHeight} PNG -> {opts.CaptureThumbnailPath}");
+                        }
+                        else
+                        {
+                            Console.WriteLine($"  [CaptureThumbnail FAIL] Could not capture end-of-script GPU framebuffer to '{opts.CaptureThumbnailPath}'.");
+                            failures++;
+                        }
+                    }
+                    else
+                    {
+                        Console.WriteLine("  [CaptureThumbnail FAIL] Renderer was not active.");
+                        failures++;
                     }
                 }
 
@@ -941,6 +1065,8 @@ public static unsafe class Program
         *pipeline = default;
 
         HubAssets hubAssets = default;
+        var thumbnailCache = new HubThumbnailCache();
+        hub.ThumbnailCache = thumbnailCache;
         var launcherUi = new HubUiController();
         var overlayUi = new CommonOverlayController();
         var feedbackModal = new FeedbackModalController();
@@ -963,6 +1089,7 @@ public static unsafe class Program
             ShaderSystem.RegisterBuiltInUiShaders(in *gpu, ref world->Assets);
 
             hubAssets = HubAssets.CreateAndLoad(ref world->Assets, log);
+            thumbnailCache.SyncOnMainThread(dataDir, hub.State.Games, ref world->Assets, gpu, pipeline: null, world, log);
             launcherUi.Initialize(ref engAlloc.Persistent, ref *world, in hubAssets);
             overlayUi.Initialize(ref engAlloc.Persistent, ref *world, in hubAssets);
 
@@ -1032,6 +1159,7 @@ public static unsafe class Program
 
             InputState mainInput = default;
             int frameCount = 0;
+            float thumbSyncAccumulatorSec = 0f;
 
             while (window.Closed == 0 && mainInput.QuitRequested == 0)
             {
@@ -1048,15 +1176,24 @@ public static unsafe class Program
                     hub.LidarActivePort = activePort;
                 }
 
-                // 2. Consume completed catalog refresh state
+                // 2. Consume completed catalog refresh state and reload fresh GPU thumbnails at Main-Thread quiescent barrier
                 if (hub.RefreshService.TryConsumeUpdatedState(out HubStateData? updated) && updated != null)
                 {
                     hub.State = updated;
+                    thumbnailCache.Invalidate();
+                    thumbnailCache.SyncOnMainThread(dataDir, hub.State.Games, ref world->Assets, gpu, pipeline, world, log);
+                    thumbSyncAccumulatorSec = 0f;
+
                     RefreshProgressSnapshot snap = hub.RefreshService.GetSnapshot();
                     if (snap.Phase == RefreshPhase.Completed)
                     {
                         hub.ClearNotice();
                     }
+                }
+                else if (hub.ScreenMode == HubScreenMode.Launcher && (thumbnailCache.IsInvalidated || thumbSyncAccumulatorSec >= 2.0f))
+                {
+                    thumbnailCache.SyncOnMainThread(dataDir, hub.State.Games, ref world->Assets, gpu, pipeline, world, log);
+                    thumbSyncAccumulatorSec = 0f;
                 }
 
                 // 3. Process pending Main-Thread quiescent barrier commands (game launch/unload, display move, refresh, WallPulse reload)
@@ -1195,6 +1332,7 @@ public static unsafe class Program
 
                 FramePacerSystem.EndFrameAndPace(ref *pacer, useSdlPreciseDelay: !opts.Hidden);
                 ProfilerSystem.EndFrame(ref *profiler);
+                thumbSyncAccumulatorSec += Math.Clamp(frameDt, 0f, 0.25f);
                 frameCount++;
             }
 
@@ -1229,6 +1367,7 @@ public static unsafe class Program
             EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubLauncherSceneId, ref engAlloc.Scratch);
             EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubOverlaySceneId, ref engAlloc.Scratch);
             EngineWorldSystem.DestroySceneObjects(ref *world, HubAssets.HubDebugSceneId, ref engAlloc.Scratch);
+            thumbnailCache.Dispose(ref world->Assets, gpu, pipeline: null);
             hubAssets.Dispose(ref world->Assets);
 
             GpuSystem.Dispose(ref *gpu, ref world->Assets);
@@ -1394,10 +1533,11 @@ public static unsafe class Program
             in uiInput,
             dt,
             vpW,
-            vpH);
+            vpH,
+            hideHubChrome: hub.HideHubChrome);
 
         // 6. Update ProfilerOverlay (F1)
-        if (ctx->ProfOverlay != null && ctx->ProfOverlay->Camera.IsValid)
+        if (!hub.HideHubChrome && ctx->ProfOverlay != null && ctx->ProfOverlay->Camera.IsValid)
         {
             bool desiredProf = hub.ProfilerVisible;
             if ((ctx->ProfOverlay->Visible != 0) != desiredProf)
@@ -1724,6 +1864,96 @@ public static unsafe class Program
             DeltaTime = FixedStepSec,
             HubTick = hub.HubTick,
         };
+    }
+
+    private static bool IsThumbnailCuePath(string? rawPath)
+    {
+        if (string.IsNullOrWhiteSpace(rawPath))
+        {
+            return false;
+        }
+
+        string trimmed = rawPath.Trim();
+        return string.Equals(trimmed, "thumbnail", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(Path.GetFileName(trimmed), "thumbnail.png", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool CaptureLatestPacketToResizedPng(
+        EnginePipelineState* pipeline,
+        GpuContext* gpu,
+        uint srcWidth,
+        uint srcHeight,
+        string outputPath,
+        int dstWidth,
+        int dstHeight)
+    {
+        if (pipeline == null || gpu == null || pipeline->HasRenderablePacket == 0 || srcWidth == 0 || srcHeight == 0)
+        {
+            return false;
+        }
+
+        int latestSlot = pipeline->WriteSlot ^ 1;
+        ref readonly RenderPacket latestPacket = ref (latestSlot == 0 ? ref pipeline->Packet0 : ref pipeline->Packet1);
+        if (latestPacket.Valid == 0)
+        {
+            return false;
+        }
+
+        GpuSystem.EnsureCaptureTarget(ref *gpu, srcWidth, srcHeight);
+        BatchRenderer.SubmitRenderPacket(ref *gpu, in latestPacket, captureToOffscreen: true, measureGpuWithFence: false);
+
+        int capW = (int)gpu->CaptureWidth;
+        int capH = (int)gpu->CaptureHeight;
+        if (capW <= 0 || capH <= 0)
+        {
+            return false;
+        }
+
+        byte[] rawRgba = new byte[checked(capW * capH * 4)];
+        if (!GpuSystem.ReadCaptureTextureRgba(ref *gpu, rawRgba))
+        {
+            return false;
+        }
+
+        int outW = dstWidth > 0 ? dstWidth : capW;
+        int outH = dstHeight > 0 ? dstHeight : capH;
+        byte[] outRgba = HubThumbnailCache.ResampleRgba(rawRgba, capW, capH, outW, outH);
+
+        string fullOut = Path.GetFullPath(outputPath);
+        string? dir = Path.GetDirectoryName(fullOut);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tmpPath = fullOut + ".tmp";
+        try
+        {
+            using (var fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write, FileShare.None, 32768))
+            {
+                var writer = new StbImageWriteSharp.ImageWriter();
+                writer.WritePng(outRgba, outW, outH, StbImageWriteSharp.ColorComponents.RedGreenBlueAlpha, fs);
+                fs.Flush();
+            }
+
+            File.Move(tmpPath, fullOut, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                {
+                    File.Delete(tmpPath);
+                }
+            }
+            catch
+            {
+            }
+
+            return false;
+        }
     }
 
     private static void CaptureLatestPacketToPng(
