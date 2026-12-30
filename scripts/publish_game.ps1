@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     Verifies a Sensor Wall game plugin's SimTests suite passes, exports the plugin archive
-    and catalog metadata, and creates or updates the GitHub Release (game-<slug>-v<version>)
-    with the zip and SHA256SUMS.txt.
+    and catalog metadata (keeping only the latest local version in dist/games/), stages
+    SHA256SUMS.txt in a temporary directory, and creates or updates the GitHub Release
+    (game-<slug>-v<version>) with the zip and SHA256SUMS.txt.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game target-pop -DryRun
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/publish_game.ps1 -Game target-pop
@@ -203,19 +204,28 @@ if ($sha256 -notmatch '^[0-9a-f]{64}$') {
     throw "Invalid SHA-256 hash in '$shaPath': '$sha256'."
 }
 
-$releaseStageDir = Join-Path $resolvedOutDir "$Game-v$gameVersion-release"
-if (Test-Path -LiteralPath $releaseStageDir) {
-    Remove-Item -LiteralPath $releaseStageDir -Recurse -Force
+# Prune any leftover <Game>-v*-release directories under dist/games/
+$escapedSlug = [regex]::Escape($Game)
+$staleReleasePattern = "^$escapedSlug-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?-release$"
+foreach ($dir in @(Get-ChildItem -LiteralPath $resolvedOutDir -Directory -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+    if ($null -eq $dir) { continue }
+    if ($dir.Name -match $staleReleasePattern) {
+        Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        Write-Host "[publish_game] Pruned stale release staging dir: $($dir.Name)/"
+    }
 }
+
+$releaseStageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("sensor-release-$Game-v$gameVersion-$PID-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $releaseStageDir | Out-Null
 
-$shaSumsPath = Join-Path $releaseStageDir 'SHA256SUMS.txt'
-Write-Utf8NoBom -Path $shaSumsPath -Content ("$sha256  $zipName`n")
+try {
+    $shaSumsPath = Join-Path $releaseStageDir 'SHA256SUMS.txt'
+    Write-Utf8NoBom -Path $shaSumsPath -Content ("$sha256  $zipName`n")
 
-$repoSlug = "$RepoOwner/$RepoName"
-$tag = "game-$Game-v$gameVersion"
-$title = "$gameName v$gameVersion"
-$notes = @"
+    $repoSlug = "$RepoOwner/$RepoName"
+    $tag = "game-$Game-v$gameVersion"
+    $title = "$gameName v$gameVersion"
+    $notes = @"
 Sensor Wall game plugin release for **$gameName** (``$Game``) v$gameVersion.
 
 - **Archive**: ``$zipName``
@@ -223,48 +233,54 @@ Sensor Wall game plugin release for **$gameName** (``$Game``) v$gameVersion.
 - **Catalog**: ``https://$RepoOwner.github.io/$RepoName/manifest.json``
 "@
 
-if ($DryRun) {
-    Write-Host '[publish_game] Step 3/3: [DRY RUN] Would publish GitHub Release:'
-    Write-Host "  Repository : $repoSlug"
-    Write-Host "  Tag        : $tag"
-    Write-Host "  Title      : $title"
-    Write-Host "  Assets     :"
-    Write-Host "    - $zipPath"
-    Write-Host "    - $shaSumsPath"
-    Write-Host "  SHA-256    : $sha256"
-    Write-Host '  Command    :'
-    Write-Host "    gh release create `"$tag`" `"$zipPath`" `"$shaSumsPath`" -R `"$repoSlug`" --title `"$title`""
-    Write-Host '[publish_game] Dry run completed successfully.'
-    exit 0
-}
+    if ($DryRun) {
+        Write-Host '[publish_game] Step 3/3: [DRY RUN] Would publish GitHub Release:'
+        Write-Host "  Repository : $repoSlug"
+        Write-Host "  Tag        : $tag"
+        Write-Host "  Title      : $title"
+        Write-Host "  Assets     :"
+        Write-Host "    - $zipPath"
+        Write-Host "    - SHA256SUMS.txt (staged temporarily during publish)"
+        Write-Host "  SHA-256    : $sha256"
+        Write-Host '  Command    :'
+        Write-Host "    gh release create `"$tag`" `"$zipPath`" `"$shaSumsPath`" -R `"$repoSlug`" --title `"$title`""
+        Write-Host '[publish_game] Dry run completed successfully.'
+    }
+    else {
+        $gh = Get-Command gh -ErrorAction SilentlyContinue
+        if (-not $gh) {
+            throw "GitHub CLI ('gh') not found on PATH. Install gh or run with -DryRun."
+        }
 
-$gh = Get-Command gh -ErrorAction SilentlyContinue
-if (-not $gh) {
-    throw "GitHub CLI ('gh') not found on PATH. Install gh or run with -DryRun."
-}
+        Write-Host "[publish_game] Step 3/3: Publishing GitHub Release '$tag' on '$repoSlug'..."
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & gh release view $tag -R $repoSlug 1>$null 2>$null
+        $releaseExists = ($LASTEXITCODE -eq 0)
+        $ErrorActionPreference = $prevEap
 
-Write-Host "[publish_game] Step 3/3: Publishing GitHub Release '$tag' on '$repoSlug'..."
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = 'Continue'
-& gh release view $tag -R $repoSlug 1>$null 2>$null
-$releaseExists = ($LASTEXITCODE -eq 0)
-$ErrorActionPreference = $prevEap
+        if ($releaseExists) {
+            Write-Host "[publish_game] Release '$tag' already exists; uploading assets with --clobber..."
+            & gh release upload $tag $zipPath $shaSumsPath -R $repoSlug --clobber
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release upload failed for '$tag' (exit code $LASTEXITCODE)."
+            }
+        }
+        else {
+            & gh release create $tag $zipPath $shaSumsPath -R $repoSlug --title $title --notes $notes
+            if ($LASTEXITCODE -ne 0) {
+                throw "gh release create failed for '$tag' (exit code $LASTEXITCODE)."
+            }
+        }
 
-if ($releaseExists) {
-    Write-Host "[publish_game] Release '$tag' already exists; uploading assets with --clobber..."
-    & gh release upload $tag $zipPath $shaSumsPath -R $repoSlug --clobber
-    if ($LASTEXITCODE -ne 0) {
-        throw "gh release upload failed for '$tag' (exit code $LASTEXITCODE)."
+        Write-Host "[publish_game] Published '$tag' successfully!"
+        if (-not $SkipManifestUpdate) {
+            Write-Host '[publish_game] Next step: commit and push catalog/manifest.json and catalog/thumbnails/ to update GitHub Pages.'
+        }
     }
 }
-else {
-    & gh release create $tag $zipPath $shaSumsPath -R $repoSlug --title $title --notes $notes
-    if ($LASTEXITCODE -ne 0) {
-        throw "gh release create failed for '$tag' (exit code $LASTEXITCODE)."
+finally {
+    if (Test-Path -LiteralPath $releaseStageDir) {
+        Remove-Item -LiteralPath $releaseStageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-}
-
-Write-Host "[publish_game] Published '$tag' successfully!"
-if (-not $SkipManifestUpdate) {
-    Write-Host '[publish_game] Next step: commit and push catalog/manifest.json and catalog/thumbnails/ to update GitHub Pages.'
 }

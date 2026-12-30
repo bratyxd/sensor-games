@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     Publishes SensorHub as a self-contained single-file ReadyToRun desktop package,
-    creates a deterministic release archive + SHA256SUMS.txt, and optionally updates
-    catalog/manifest.json's hub entry.
+    creates a deterministic release archive + SHA256SUMS.txt, prunes older local versions
+    for the target runtime in dist/hub/ so only the latest version is retained, and
+    optionally updates catalog/manifest.json's hub entry.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_hub.ps1 -UpdateManifest
 #>
@@ -314,6 +315,42 @@ function ConvertTo-OrderedValue {
     return $dict
 }
 
+function Remove-StaleHubArtifacts {
+    param(
+        [Parameter(Mandatory = $true)][string]$OutDirPath,
+        [Parameter(Mandatory = $true)][string]$KeepDirName,
+        [Parameter(Mandatory = $true)][string]$KeepZipName,
+        [Parameter(Mandatory = $true)][string]$RuntimeId
+    )
+
+    $escapedRuntime = [regex]::Escape($RuntimeId)
+    $dirPattern = "^SensorHub-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?-$escapedRuntime$"
+    $zipPattern = "^sensor-hub-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?-$escapedRuntime\.zip$"
+    $pruned = New-Object System.Collections.Generic.List[string]
+
+    foreach ($dir in @(Get-ChildItem -LiteralPath $OutDirPath -Directory -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+        if ($null -eq $dir) { continue }
+        if ($dir.Name -ieq $KeepDirName) { continue }
+        if ($dir.Name -match $dirPattern) {
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+            $pruned.Add("$($dir.Name)/")
+        }
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $OutDirPath -File -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+        if ($null -eq $file) { continue }
+        if ($file.Name -ieq $KeepZipName) { continue }
+        if ($file.Name -match $zipPattern) {
+            Remove-Item -LiteralPath $file.FullName -Force
+            $pruned.Add($file.Name)
+        }
+    }
+
+    foreach ($name in $pruned) {
+        Write-Host "[build_hub] Pruned older artifact: $name"
+    }
+}
+
 # --- Main ---
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -360,7 +397,8 @@ if (-not (Test-Path -LiteralPath $resolvedOutDir)) {
     New-Item -ItemType Directory -Force -Path $resolvedOutDir | Out-Null
 }
 
-$publishDir = Join-Path $resolvedOutDir "SensorHub-v$Version-$Runtime"
+$publishDirName = "SensorHub-v$Version-$Runtime"
+$publishDir = Join-Path $resolvedOutDir $publishDirName
 if (Test-Path -LiteralPath $publishDir) {
     Remove-Item -LiteralPath $publishDir -Recurse -Force
 }
@@ -402,6 +440,20 @@ $sizeBytes = [int64](Get-Item -LiteralPath $zipPath).Length
 
 $shaSumsPath = Join-Path $resolvedOutDir 'SHA256SUMS.txt'
 Write-Utf8NoBomAtomic -Path $shaSumsPath -Content ("$sha256  $zipName`n")
+
+if (-not (Test-Path -LiteralPath $publishDir -PathType Container) -or
+    -not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or
+    $sizeBytes -le 0 -or
+    -not (Test-Path -LiteralPath $shaSumsPath -PathType Leaf) -or
+    $sha256 -notmatch '^[0-9a-f]{64}$') {
+    throw "Release artifact verification failed under '$resolvedOutDir'; skipping pruning of older versions."
+}
+
+Remove-StaleHubArtifacts `
+    -OutDirPath $resolvedOutDir `
+    -KeepDirName $publishDirName `
+    -KeepZipName $zipName `
+    -RuntimeId $Runtime
 
 $publishedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
 $downloadUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/hub-v$Version/$zipName"

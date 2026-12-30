@@ -43,9 +43,9 @@ sensor-games/
 ├── scripts/
 │   ├── get_sdk.ps1                   # Downloads/caches Bring Engine SDK v0.26.0 & writes .bring-sdk.props
 │   ├── capture_thumbnail.ps1         # Runs SensorHub --hidden --capture-thumbnail to save 640x360 in-game PNG
-│   ├── export_game.ps1               # Packs .bpack, enforces 0 loose textures, builds deterministic plugin zip
-│   ├── build_hub.ps1                 # Publishes SensorHub win-x64 ReadyToRun single-file archive + SHA256SUMS
-│   ├── publish_game.ps1              # Runs SimTests + export + creates/updates GitHub Release game-<slug>-v<ver>
+│   ├── export_game.ps1               # Packs .bpack, enforces 0 loose textures, builds deterministic plugin zip (pruning older dist/games/ versions)
+│   ├── build_hub.ps1                 # Publishes SensorHub win-x64 ReadyToRun single-file archive + SHA256SUMS (pruning older dist/hub/ versions)
+│   ├── publish_game.ps1              # Runs SimTests + export, stages SHA256SUMS in temp, creates/updates GitHub Release game-<slug>-v<ver>
 │   └── deploy_feedback_worker.ps1    # Interactive Cloudflare Worker + D1 + secret deployment helper
 ├── docs/
 │   ├── architecture.md               # This document
@@ -200,7 +200,7 @@ See [docs/feedback-deploy.md](./feedback-deploy.md) for the complete deployment 
 ## 6. Build, Export & CI Guardrails
 
 1. **Zero loose textures**: `scripts/export_game.ps1` and `.github/workflows/ci.yml` strictly reject any `.png`, `.jpg`, `.jpeg`, `.bmp`, or `.tga` inside `assets/` or `bundles/`, pack `raw_assets/<bundle>/` into `bundles/<bundle>.bpack` via `BringPacker`, and double-check every staged archive with `BringPacker --verify-no-loose-textures`.
-2. **Deterministic archives**: Both `export_game.ps1` and `build_hub.ps1` construct `.zip` archives using sorted POSIX relative paths and fixed UTC entry timestamps (`2020-01-01T00:00:00Z`), producing reproducible SHA-256 digests across builds.
+2. **Deterministic archives & latest-only local `dist/`**: Both `export_game.ps1` and `build_hub.ps1` construct `.zip` archives using sorted POSIX relative paths and fixed UTC entry timestamps (`2020-01-01T00:00:00Z`), producing reproducible SHA-256 digests across builds. After a new build/export succeeds and is verified, `build_hub.ps1` prunes older local versions for that runtime in `dist/hub/`, `export_game.ps1` prunes older local versions and stale `-release/` directories for that game slug in `dist/games/`, and `publish_game.ps1` stages `SHA256SUMS.txt` in a temporary directory (cleaned in `finally`) so local `dist/` retains only the latest version per target.
 3. **CI verification (`.github/workflows/ci.yml`)**:
    - Builds `SensorGames.sln` in `Release` against Bring Engine SDK `v0.26.0` on `.NET 10`.
    - Runs `SensorHub.Tests` and every template/game `SimTests` suite.

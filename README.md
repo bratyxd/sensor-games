@@ -68,7 +68,7 @@ Common `SensorHub` CLI options:
 
 ### Build Standalone Release Package (`win-x64`)
 
-Publishes a self-contained single-file ReadyToRun package into `dist/hub/SensorHub-v<ver>-win-x64/`, creates a deterministic archive `dist/hub/sensor-hub-v<ver>-win-x64.zip`, and writes `dist/hub/SHA256SUMS.txt`:
+Publishes a self-contained single-file ReadyToRun package into `dist/hub/SensorHub-v<ver>-win-x64/`, creates a deterministic archive `dist/hub/sensor-hub-v<ver>-win-x64.zip`, writes `dist/hub/SHA256SUMS.txt`, and automatically prunes older local versions for the target runtime in `dist/hub/` so only the latest version is retained:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_hub.ps1
@@ -129,7 +129,7 @@ The skill scaffolds under `games/<slug>/` from `template/sensor-game-template/`,
 
 First capture (or refresh) the game's representative 640x360 16:9 active-gameplay screenshot (`games/<slug>/thumbnail.png`) directly from the running game via `scripts/capture_thumbnail.ps1` and inspect it visually.
 
-Then run `scripts/export_game.ps1` to pack `raw_assets/` into `bundles/*.bpack` via `BringPacker`, enforce **zero loose textures** in `assets/` and `bundles/`, compile the Release plugin DLL, stage a minimal plugin package, build deterministic `dist/games/<slug>-v<ver>.zip` + `.sha256`, copy `games/<slug>/thumbnail.png` to `catalog/thumbnails/<slug>.png` (displayed inside `SensorHub` game cards), and update `catalog/manifest.json`:
+Then run `scripts/export_game.ps1` to pack `raw_assets/` into `bundles/*.bpack` via `BringPacker`, enforce **zero loose textures** in `assets/` and `bundles/`, compile the Release plugin DLL, stage a minimal plugin package, build deterministic `dist/games/<slug>-v<ver>.zip` + `.sha256`, prune older local versions of `<slug>` in `dist/games/` so only the latest version is retained, copy `games/<slug>/thumbnail.png` to `catalog/thumbnails/<slug>.png` (displayed inside `SensorHub` game cards), and update `catalog/manifest.json`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/capture_thumbnail.ps1 -Game target-pop
@@ -138,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Gam
 
 ### Publish a GitHub Release
 
-Executes the game's `SimTests` suite first (ensuring Bring SDK is present), then runs `export_game.ps1` and creates/updates the GitHub Release `game-<slug>-v<ver>` uploading `<slug>-v<ver>.zip` and `SHA256SUMS.txt`:
+Executes the game's `SimTests` suite first (ensuring Bring SDK is present), then runs `export_game.ps1`, stages `SHA256SUMS.txt` in a temporary directory (pruning any stale local `<slug>-v*-release/` folders so `dist/games/` retains only the latest version), and creates/updates the GitHub Release `game-<slug>-v<ver>` uploading `<slug>-v<ver>.zip` and `SHA256SUMS.txt`:
 
 ```powershell
 # Preview without calling GitHub:

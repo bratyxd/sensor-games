@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Builds, validates, packs, and exports a Sensor Wall game plugin into a deterministic
-    release archive, copies its catalog thumbnail, and updates catalog/manifest.json.
+    release archive, prunes older local versions of that game in dist/games/ so only the
+    latest version is retained, copies its catalog thumbnail, and updates catalog/manifest.json.
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_game.ps1 -Game target-pop
 #>
@@ -422,6 +423,46 @@ function ConvertTo-OrderedGameEntry {
     return $entry
 }
 
+function Remove-StaleGameArtifacts {
+    param(
+        [Parameter(Mandatory = $true)][string]$OutDirPath,
+        [Parameter(Mandatory = $true)][string]$GameSlug,
+        [Parameter(Mandatory = $true)][string]$KeepZipName,
+        [Parameter(Mandatory = $true)][string]$KeepShaName
+    )
+
+    $escapedSlug = [regex]::Escape($GameSlug)
+    $artifactPattern = "^$escapedSlug-v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\.zip|\.sha256|-release)$"
+    $pruned = New-Object System.Collections.Generic.List[string]
+
+    foreach ($item in @(Get-ChildItem -LiteralPath $OutDirPath -ErrorAction SilentlyContinue | Sort-Object -Property Name)) {
+        if ($null -eq $item) { continue }
+        if ($item.Name -notmatch $artifactPattern) { continue }
+
+        if ($item.PSIsContainer) {
+            if ($item.Name.EndsWith('-release', [System.StringComparison]::OrdinalIgnoreCase)) {
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force
+                $pruned.Add("$($item.Name)/")
+            }
+            continue
+        }
+
+        if ($item.Name -ieq $KeepZipName -or $item.Name -ieq $KeepShaName) {
+            continue
+        }
+
+        if ($item.Name.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase) -or
+            $item.Name.EndsWith('.sha256', [System.StringComparison]::OrdinalIgnoreCase)) {
+            Remove-Item -LiteralPath $item.FullName -Force
+            $pruned.Add($item.Name)
+        }
+    }
+
+    foreach ($name in $pruned) {
+        Write-Host "[export_game] Pruned older/stale artifact: $name"
+    }
+}
+
 # --- Main ---
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -668,14 +709,28 @@ try {
     }
 
     $zipName = "$Game-v$gameVersion.zip"
+    $shaName = "$Game-v$gameVersion.sha256"
     $zipPath = Join-Path $resolvedOutDir $zipName
-    $shaPath = Join-Path $resolvedOutDir "$Game-v$gameVersion.sha256"
+    $shaPath = Join-Path $resolvedOutDir $shaName
 
     New-DeterministicZip -SourceDir $stageDir -ZipPath $zipPath
 
     $sha256 = Get-Sha256Hex -FilePath $zipPath
     $sizeBytes = [int64](Get-Item -LiteralPath $zipPath).Length
     Write-Utf8NoBomAtomic -Path $shaPath -Content ($sha256 + "`n")
+
+    if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf) -or
+        $sizeBytes -le 0 -or
+        -not (Test-Path -LiteralPath $shaPath -PathType Leaf) -or
+        $sha256 -notmatch '^[0-9a-f]{64}$') {
+        throw "Export artifact verification failed under '$resolvedOutDir'; skipping pruning of older versions."
+    }
+
+    Remove-StaleGameArtifacts `
+        -OutDirPath $resolvedOutDir `
+        -GameSlug $Game `
+        -KeepZipName $zipName `
+        -KeepShaName $shaName
 }
 finally {
     if (Test-Path -LiteralPath $stageDir) {

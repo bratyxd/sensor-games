@@ -109,7 +109,7 @@ jobs:
         with:
           name: sensor-hub-win-x64
           path: |
-            dist/hub/sensor-hub-v*-win-x64.zip
+            dist/hub/sensor-hub-v${{ steps.meta.outputs.version }}-win-x64.zip
             dist/hub/SHA256SUMS.txt
           if-no-files-found: error
 
