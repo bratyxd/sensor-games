@@ -66,6 +66,8 @@ export type WallPulseUiAction =
   | { readonly kind: 'start_sync' }
   | { readonly kind: 'open_menu' }
   | { readonly kind: 'close_menu' }
+  | { readonly kind: 'toggle_menu' }
+  | { readonly kind: 'cancel_or_menu' }
   | { readonly kind: 'mount_click'; readonly mountSide: MountSide }
   | { readonly kind: 'mount_hover'; readonly mountSide: MountSide | null }
   | { readonly kind: 'bg_start_now' }

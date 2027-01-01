@@ -26,6 +26,7 @@ import {
 } from '../shared/types.js';
 import { CatalogRefreshService } from './catalog.js';
 import { parseHubCliArgs } from './cli.js';
+import { createCursorSyncController } from './cursorSync.js';
 import { submitFeedback } from './feedback.js';
 import { LidarSidecarSupervisor } from './lidarSidecar.js';
 import { createHubLogger } from './logger.js';
@@ -121,6 +122,7 @@ let childCursorRequested = false;
 let tuioReceiver: TuioUdpReceiver | null = null;
 let tuioWsRelay: TuioWebSocketRelay | null = null;
 let tuioStatusTimer: ReturnType<typeof setInterval> | null = null;
+let notifiedFirstTuioPacket = false;
 
 const refreshService = new CatalogRefreshService();
 
@@ -201,6 +203,7 @@ async function configureTuio(): Promise<TuioBridgeStatus> {
   }
 
   try {
+    notifiedFirstTuioPacket = false;
     tuioReceiver = createTuioUdpReceiver({
       port: settings.tuioPort,
       host: '0.0.0.0',
@@ -210,6 +213,10 @@ async function configureTuio(): Promise<TuioBridgeStatus> {
           win.webContents.send(BROUGHT_IPC_CHANNELS.tuioFrame, frame);
         }
         tuioWsRelay?.broadcastFrame(frame);
+        if (!notifiedFirstTuioPacket) {
+          notifiedFirstTuioPacket = true;
+          sendHub(HUB_IPC.evTuioStatus, getTuioStatus());
+        }
       },
       onError: (err) => logger.warn('tuio', err.message),
     });
@@ -262,13 +269,21 @@ async function applyCursorToSubframes(win: BrowserWindow, visible: boolean): Pro
   }
 }
 
-async function syncCursorVisibility(): Promise<void> {
-  const visible = computeEffectiveCursorVisible();
-  await desktopHandle?.setCursorVisible(visible);
-  const win = desktopHandle?.getWindow();
-  if (win && !win.isDestroyed()) {
-    await applyCursorToSubframes(win, visible);
-  }
+const cursorSync = createCursorSyncController({
+  computeVisible: computeEffectiveCursorVisible,
+  setDesktopCursorVisible: async (visible) => {
+    await desktopHandle?.setCursorVisible(visible);
+  },
+  applySubframesCursorVisible: async (visible) => {
+    const win = desktopHandle?.getWindow();
+    if (win && !win.isDestroyed()) {
+      await applyCursorToSubframes(win, visible);
+    }
+  },
+});
+
+function syncCursorVisibility(): Promise<void> {
+  return cursorSync.sync();
 }
 
 // ── Game View Model Resolution ────────────────────────────────────────────
@@ -671,6 +686,33 @@ desktopHandle = createBroughtDesktopApp(
       ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.tuioGetStatus);
       ipcMain.handle(BROUGHT_IPC_CHANNELS.tuioGetStatus, () => getTuioStatus());
 
+      // Always log renderer warnings/errors, crashes, and load failures to hub.log in production.
+      win.webContents.on('console-message', (details) => {
+        const loc = details.sourceId ? ` (${details.sourceId}:${details.lineNumber})` : '';
+        if (details.level === 'error') {
+          logger.error('renderer', `${details.message}${loc}`);
+        } else if (details.level === 'warning') {
+          logger.warn('renderer', `${details.message}${loc}`);
+        }
+      });
+
+      win.webContents.on('render-process-gone', (_event, details) => {
+        logger.error(
+          'renderer',
+          `render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`,
+        );
+      });
+
+      win.webContents.on(
+        'did-fail-load',
+        (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+          logger.error(
+            'renderer',
+            `did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL} mainFrame=${isMainFrame}`,
+          );
+        },
+      );
+
       // Intercept global hotkeys reliably even when keyboard focus is inside a cross-origin game iframe.
       win.webContents.on('before-input-event', (event, input) => {
         if (input.type !== 'keyDown' || input.isAutoRepeat) {
@@ -679,13 +721,26 @@ desktopHandle = createBroughtDesktopApp(
         const key = input.key;
         if (key === 'Escape') {
           if (activeMode === 'wallpulse' && !overlayOpen) {
-            // Let WallPulse handle its own ESC menu & sync wizard cancel.
+            // Let Escape flow cleanly to the focused WallPulse iframe (and parent fallback if parent held focus).
             return;
           }
           event.preventDefault();
           sendHub(HUB_IPC.evShortcut, { key: 'Escape' });
-        } else if ((key === 'o' || key === 'O') && activeMode === 'hub' && !overlayOpen) {
+        } else if (
+          (key === 'o' || key === 'O') &&
+          activeMode === 'hub' &&
+          !overlayOpen &&
+          !input.control &&
+          !input.alt &&
+          !input.meta
+        ) {
           sendHub(HUB_IPC.evShortcut, { key: 'O' });
+        }
+      });
+
+      win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+        if (isMainFrame) {
+          cursorSync.resetDesktopCursorState(true);
         }
       });
 
@@ -699,6 +754,9 @@ desktopHandle = createBroughtDesktopApp(
       if (settings.debugOverlayEnabled) {
         lidarSidecar.sendCommand({ cmd: 'set_debug_dots', enabled: true });
       }
+      // Mark main window ready only after loadURL/did-finish-load completed so desktop
+      // insertCSS/removeInsertedCSS can never race with brought/electron's did-finish-load hook.
+      cursorSync.markReady();
       await syncCursorVisibility();
 
       attachHubSmokeHarness(win);

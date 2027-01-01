@@ -175,8 +175,16 @@ async function bootstrap(): Promise<void> {
 
   const hud = createWallPulseHud(hudRoot, enqueueUiAction);
 
+  const resolveKeyboardEventKey = (event: KeyboardEvent): WallPulseKey | undefined => {
+    const byCode = CODE_TO_KEY[event.code];
+    if (byCode) return byCode;
+    if (event.key === 'o' || event.key === 'O') return 'KeyO';
+    if (event.key === 'Escape') return 'Escape';
+    return undefined;
+  };
+
   const onKeyDown = (event: KeyboardEvent): void => {
-    const mapped = CODE_TO_KEY[event.code];
+    const mapped = resolveKeyboardEventKey(event);
     if (!mapped) return;
 
     if (PREVENT_DEFAULT_CODES.has(event.code)) {
@@ -190,7 +198,7 @@ async function bootstrap(): Promise<void> {
   };
 
   const onKeyUp = (event: KeyboardEvent): void => {
-    const mapped = CODE_TO_KEY[event.code];
+    const mapped = resolveKeyboardEventKey(event);
     if (!mapped) return;
     keysDown.delete(mapped);
   };

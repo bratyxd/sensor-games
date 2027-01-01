@@ -22,6 +22,8 @@ import {
   createLidarHitsPostMessage,
   createTuioPostMessage,
   HubInputUnifier,
+  resolveWallPulseFallbackCommand,
+  shouldPushTuioStatusToChild,
   type DebugHitSource,
 } from './inputBridge.js';
 import { FeedbackModal } from './ui/feedbackModal.js';
@@ -80,6 +82,9 @@ class SensorHubApp {
   private bannerText = '';
   private lastChildDiagnostics = '';
   private pendingDiagResolve: ((text: string) => void) | null = null;
+  private focusRafId: number | null = null;
+  private focusingChild = false;
+  private lastTuioHostStatePushAtMs = 0;
 
   constructor(mountEl: HTMLElement) {
     this.root = document.createElement('div');
@@ -201,6 +206,7 @@ class SensorHubApp {
 
     this.bindDesktopEvents();
     this.bindIframeBridge();
+    this.bindParentFocusAndKeyboardFallback();
     this.bindLauncherPointerFeedback();
     this.applyDebugOverlayOptions();
     this.renderLauncher();
@@ -228,6 +234,64 @@ class SensorHubApp {
     const open = this.isAnyOverlayOpen();
     void this.desktop?.hub?.invoke(HUB_IPC.setOverlayOpen, { open });
     this.postHostStateToChild();
+    if (!open && this.mode !== 'hub') {
+      this.focusActiveChild();
+    }
+  }
+
+  private focusActiveChild(): void {
+    if (this.mode === 'hub' || this.isAnyOverlayOpen() || this.focusingChild) {
+      return;
+    }
+
+    const focusNow = (): void => {
+      if (this.mode === 'hub' || this.isAnyOverlayOpen()) {
+        return;
+      }
+      this.focusingChild = true;
+      try {
+        if (
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement !== this.iframe &&
+          document.activeElement !== document.body
+        ) {
+          document.activeElement.blur();
+        }
+        this.iframe.focus({ preventScroll: true });
+        this.iframe.contentWindow?.focus();
+      } catch {
+        // Ignore cross-origin / detached iframe focus races during navigation.
+      } finally {
+        this.focusingChild = false;
+      }
+    };
+
+    focusNow();
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+    }
+    this.focusRafId = requestAnimationFrame(() => {
+      this.focusRafId = null;
+      focusNow();
+    });
+  }
+
+  private updateCornerMenuButton(): void {
+    if (this.mode === 'wallpulse') {
+      this.cornerMenuBtn.innerHTML = '<span>Hub Settings</span>';
+      this.cornerMenuBtn.title = 'Open SensorHub Settings';
+      this.cornerMenuBtn.classList.remove('pos-launcher');
+      this.cornerMenuBtn.classList.add('pos-bottom-right');
+    } else if (this.mode === 'game') {
+      this.cornerMenuBtn.innerHTML = '<span>Menu</span><span class="kbd">ESC</span>';
+      this.cornerMenuBtn.title = 'Open SensorHub Menu (ESC)';
+      this.cornerMenuBtn.classList.remove('pos-bottom-right', 'pos-launcher');
+    } else {
+      this.cornerMenuBtn.innerHTML = '<span>Menu</span><span class="kbd">ESC</span>';
+      this.cornerMenuBtn.title = 'Open SensorHub Menu (ESC)';
+      this.cornerMenuBtn.classList.remove('pos-bottom-right');
+      this.cornerMenuBtn.classList.add('pos-launcher');
+    }
   }
 
   private setSettingsDrawerOpen(open: boolean): void {
@@ -341,14 +405,17 @@ class SensorHubApp {
   // ── Mode Switching (Hub <-> Game <-> WallPulse) ─────────────────────────
 
   private returnToHub(): void {
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
     this.mode = 'hub';
     this.activeGame = null;
     this.lastChildDiagnostics = '';
     this.iframe.src = 'about:blank';
     this.appHost.classList.add('hidden');
     this.launcher.setVisible(true);
-    this.cornerMenuBtn.classList.remove('pos-bottom-right');
-    this.cornerMenuBtn.classList.add('pos-launcher');
+    this.updateCornerMenuButton();
     void this.desktop?.hub?.invoke(HUB_IPC.setActiveMode, { mode: 'hub' });
     this.renderLauncher();
     this.renderSettingsDrawer();
@@ -369,10 +436,11 @@ class SensorHubApp {
     this.lastChildDiagnostics = '';
     this.launcher.setVisible(false);
     this.appHost.classList.remove('hidden');
-    this.cornerMenuBtn.classList.remove('pos-bottom-right', 'pos-launcher');
+    this.updateCornerMenuButton();
     this.iframe.src = game.gameUrl;
     void this.desktop?.hub?.invoke(HUB_IPC.setActiveMode, { mode: 'game' });
     this.renderSettingsDrawer();
+    this.focusActiveChild();
   }
 
   private launchWallPulse(): void {
@@ -387,11 +455,11 @@ class SensorHubApp {
     this.lastChildDiagnostics = '';
     this.launcher.setVisible(false);
     this.appHost.classList.remove('hidden');
-    this.cornerMenuBtn.classList.remove('pos-launcher');
-    this.cornerMenuBtn.classList.add('pos-bottom-right');
+    this.updateCornerMenuButton();
     this.iframe.src = this.wallPulseUrl;
     void this.desktop?.hub?.invoke(HUB_IPC.setActiveMode, { mode: 'wallpulse' });
     this.renderSettingsDrawer();
+    this.focusActiveChild();
   }
 
   // ── Parent <-> Child Iframe Protocol ────────────────────────────────────
@@ -415,6 +483,7 @@ class SensorHubApp {
     if (this.mode === 'hub') {
       return;
     }
+    this.lastTuioHostStatePushAtMs = performance.now();
     this.postToChild(
       createHostStateMessage({
         overlayOpen: this.isAnyOverlayOpen(),
@@ -473,6 +542,7 @@ class SensorHubApp {
       if (this.mode !== 'hub') {
         this.postHostStateToChild();
         this.hydrateWallPulseLidarState();
+        this.focusActiveChild();
       }
     });
 
@@ -490,6 +560,7 @@ class SensorHubApp {
       if (type === 'sensorhub:child-ready') {
         this.postHostStateToChild();
         this.hydrateWallPulseLidarState();
+        this.focusActiveChild();
       } else if (type === 'sensorhub:lidar-cmd') {
         const payload = msg.payload;
         if (typeof payload === 'object' && payload !== null && !Array.isArray(payload)) {
@@ -568,13 +639,23 @@ class SensorHubApp {
             this.renderSettingsDrawer();
           }
           break;
-        case HUB_IPC.evTuioStatus:
-          this.tuioStatus = msg.payload as TuioBridgeStatus;
+        case HUB_IPC.evTuioStatus: {
+          const prevTuio = this.tuioStatus;
+          const nextTuio = msg.payload as TuioBridgeStatus;
+          this.tuioStatus = nextTuio;
           this.launcher.updateSensors(this.lidarState, this.tuioStatus);
           if (this.settingsDrawer.isOpen()) {
             this.renderSettingsDrawer();
           }
+          const nowMs = performance.now();
+          if (
+            this.mode !== 'hub' &&
+            shouldPushTuioStatusToChild(prevTuio, nextTuio, this.lastTuioHostStatePushAtMs, nowMs)
+          ) {
+            this.postHostStateToChild();
+          }
           break;
+        }
         case HUB_IPC.evRefreshProgress:
           this.refreshModal.render(msg.payload as RefreshProgressSnapshot);
           break;
@@ -599,6 +680,36 @@ class SensorHubApp {
         }
         default:
           break;
+      }
+    });
+  }
+
+  private bindParentFocusAndKeyboardFallback(): void {
+    window.addEventListener('focus', () => {
+      if (this.mode !== 'hub' && !this.isAnyOverlayOpen()) {
+        this.focusActiveChild();
+      }
+    });
+
+    window.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (this.mode === 'hub' || this.isAnyOverlayOpen()) {
+        return;
+      }
+      if (event.ctrlKey || event.altKey || event.metaKey) {
+        return;
+      }
+
+      // If a key somehow landed on the parent Hub document instead of the embedded child iframe,
+      // immediately restore OOPIF focus and forward WallPulse's critical O / ESC commands.
+      this.focusActiveChild();
+
+      if (this.mode !== 'wallpulse' || event.repeat) {
+        return;
+      }
+      const command = resolveWallPulseFallbackCommand(event.code, event.key);
+      if (command) {
+        event.preventDefault();
+        this.postToChild(createCommandMessage(command));
       }
     });
   }

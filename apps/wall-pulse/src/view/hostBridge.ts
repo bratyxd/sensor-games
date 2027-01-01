@@ -148,6 +148,7 @@ export function createSensorHubBridge(options: {
     switch (data.type) {
       case 'sensorhub:host-state': {
         applyHostState(state, data as unknown as SensorHubHostState);
+        onLidarEventsApplied?.();
         break;
       }
 
@@ -166,7 +167,9 @@ export function createSensorHubBridge(options: {
         } else if (cmd === 'start-sync' || cmd === 'align-begin') {
           onUiAction({ kind: 'start_sync' });
         } else if (cmd === 'toggle-menu') {
-          onUiAction({ kind: state.menuOpen ? 'close_menu' : 'open_menu' });
+          onUiAction({ kind: 'toggle_menu' });
+        } else if (cmd === 'cancel-or-menu') {
+          onUiAction({ kind: 'cancel_or_menu' });
         } else if (cmd === 'reset') {
           onReset?.();
         }

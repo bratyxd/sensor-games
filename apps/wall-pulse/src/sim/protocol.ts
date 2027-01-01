@@ -124,17 +124,27 @@ export type LidarBridgeCommand =
   | { readonly cmd: 'reload_calibration' }
   | { readonly cmd: 'set_mount_side'; readonly mountSide: MountSide; readonly aspect: number };
 
+export interface SensorHubTuioStatus {
+  readonly enabled?: boolean;
+  readonly listening?: boolean;
+  readonly udpPort?: number | null;
+  readonly packetsReceived?: number;
+  readonly activeCursors?: number;
+}
+
 export interface SensorHubHostState {
   readonly overlayOpen?: boolean;
   readonly soundEnabled?: boolean;
   readonly masterVolume?: number;
   readonly mouseTestEnabled?: boolean;
   readonly debugOverlay?: boolean;
+  readonly debugOverlayEnabled?: boolean;
   readonly tuioEnabled?: boolean;
   readonly tuioConnected?: boolean;
   readonly tuioPort?: number;
   readonly tuioPackets?: number;
   readonly tuioActiveCursors?: number;
+  readonly tuioStatus?: SensorHubTuioStatus | null;
   readonly embedded?: boolean;
 }
 
@@ -143,7 +153,8 @@ export type SensorHubCommandName =
   | 'reset'
   | 'start-sync'
   | 'align-begin'
-  | 'toggle-menu';
+  | 'toggle-menu'
+  | 'cancel-or-menu';
 
 export type SensorHubIncomingMessage =
   | ({ readonly type: 'sensorhub:host-state' } & SensorHubHostState)

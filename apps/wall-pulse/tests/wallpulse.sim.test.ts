@@ -416,14 +416,23 @@ describe('WallPulse headless simulation', () => {
       ports: ['AUTO', 'COM3', 'COM7'],
     });
 
-    // Open menu via ESC
+    // Open menu via ESC -> cursor becomes visible for clicking 9-row menu
     stepKeys(s, ['Escape']);
     expect(s.menuOpen).toBe(true);
     expect(s.menuCursor).toBe(0);
+    expect(s.wantCursorVisible).toBe(true);
+    expect(s.events).toContainEqual({ kind: 'cursor_visibility', visible: true });
 
-    // Row 0: Resume
+    // Staying in menu does not oscillate cursor visibility
+    stepKeys(s, []);
+    expect(s.wantCursorVisible).toBe(true);
+    expect(s.events.some((e) => e.kind === 'cursor_visibility')).toBe(false);
+
+    // Row 0: Resume -> cursor hides again
     stepKeys(s, ['Enter']);
     expect(s.menuOpen).toBe(false);
+    expect(s.wantCursorVisible).toBe(false);
+    expect(s.events).toContainEqual({ kind: 'cursor_visibility', visible: false });
 
     // Reopen and exercise rows 2..8
     stepKeys(s, ['Escape']);
@@ -533,5 +542,118 @@ describe('WallPulse headless simulation', () => {
     const hashA = runScenario();
     const hashB = runScenario();
     expect(hashA).toBe(hashB);
+  });
+
+  it('handles start_sync, toggle_menu, and cancel_or_menu commands with matching cursor visibility', () => {
+    const s = createWallPulseState();
+    expect(s.menuOpen).toBe(false);
+    expect(s.wantCursorVisible).toBe(false);
+
+    // cancel_or_menu from idle opens 9-row ESC menu and shows OS cursor
+    stepKeys(s, [], { uiActions: [{ kind: 'cancel_or_menu' }] });
+    expect(s.menuOpen).toBe(true);
+    expect(s.wantCursorVisible).toBe(true);
+    expect(s.events).toContainEqual({ kind: 'cursor_visibility', visible: true });
+
+    // cancel_or_menu again closes menu and hides OS cursor
+    stepKeys(s, [], { uiActions: [{ kind: 'cancel_or_menu' }] });
+    expect(s.menuOpen).toBe(false);
+    expect(s.wantCursorVisible).toBe(false);
+    expect(s.events).toContainEqual({ kind: 'cursor_visibility', visible: false });
+
+    // toggle_menu opens and closes menu cleanly
+    stepKeys(s, [], { uiActions: [{ kind: 'toggle_menu' }] });
+    expect(s.menuOpen).toBe(true);
+    expect(s.wantCursorVisible).toBe(true);
+    stepKeys(s, [], { uiActions: [{ kind: 'toggle_menu' }] });
+    expect(s.menuOpen).toBe(false);
+    expect(s.wantCursorVisible).toBe(false);
+
+    // start_sync launches Step 1 ChooseMount, then cancel_or_menu cancels wizard (does NOT open menu)
+    stepKeys(s, [], { uiActions: [{ kind: 'start_sync' }] });
+    expect(s.alignStep).toBe('choose_mount');
+    expect(s.wantCursorVisible).toBe(true);
+
+    stepKeys(s, [], { uiActions: [{ kind: 'cancel_or_menu' }] });
+    expect(s.alignStep).toBe('none');
+    expect(s.menuOpen).toBe(false);
+    expect(s.wantCursorVisible).toBe(false);
+    expect(s.events).toContainEqual({ kind: 'align_cancelled' });
+
+    // cancel_or_menu also cancels active standalone background capture
+    applyLidarBridgeEvent(s, {
+      type: 'status',
+      connected: true,
+      port: 'AUTO',
+      resolvedPort: 'COM4',
+      baud: 256000,
+      scanHz: 10,
+      bgCaptured: false,
+      bgProgress: 0,
+      bgCapturing: false,
+      mountSide: 0,
+      wallWidthMm: 3000,
+      wallHeightMm: 2000,
+      alignStep: 'none',
+      alignLockProgress: 0,
+      lastMessage: 'OK',
+    });
+    stepKeys(s, ['Escape']);
+    stepKeys(s, [], { uiActions: [{ kind: 'menu_row_click', row: 3 }] });
+    expect(s.standaloneBgActive).toBe(true);
+
+    stepKeys(s, [], { uiActions: [{ kind: 'cancel_or_menu' }] });
+    expect(s.standaloneBgActive).toBe(false);
+    expect(s.menuOpen).toBe(false);
+    expect(s.events).toContainEqual({ kind: 'bg_capture_cancelled' });
+  });
+
+  it('syncs both flat and nested SensorHub host-state schemas (debugOverlayEnabled + tuioStatus)', () => {
+    const s = createWallPulseState();
+
+    // Nested Hub schema (`debugOverlayEnabled` + `tuioStatus`)
+    applyHostState(s, {
+      debugOverlayEnabled: true,
+      tuioStatus: {
+        enabled: true,
+        listening: true,
+        udpPort: 4123,
+        packetsReceived: 27,
+        activeCursors: 3,
+      },
+    });
+    expect(s.debugOverlay).toBe(true);
+    expect(s.tuioEnabled).toBe(true);
+    expect(s.tuioConnected).toBe(true);
+    expect(s.tuioPort).toBe(4123);
+    expect(s.tuioPackets).toBe(27);
+    expect(s.tuioActiveCursors).toBe(3);
+    expect(
+      s.events.some(
+        (e) => e.kind === 'lidar_cmd' && e.payload.cmd === 'set_debug_dots' && e.payload.enabled,
+      ),
+    ).toBe(true);
+
+    // Flat schema (`debugOverlay` + flat TUIO fields)
+    s.events.length = 0;
+    applyHostState(s, {
+      debugOverlay: false,
+      tuioEnabled: false,
+      tuioConnected: false,
+      tuioPort: 3333,
+      tuioPackets: 0,
+      tuioActiveCursors: 0,
+    });
+    expect(s.debugOverlay).toBe(false);
+    expect(s.tuioEnabled).toBe(false);
+    expect(s.tuioConnected).toBe(false);
+    expect(s.tuioPort).toBe(3333);
+    expect(s.tuioPackets).toBe(0);
+    expect(s.tuioActiveCursors).toBe(0);
+    expect(
+      s.events.some(
+        (e) => e.kind === 'lidar_cmd' && e.payload.cmd === 'set_debug_dots' && !e.payload.enabled,
+      ),
+    ).toBe(true);
   });
 });

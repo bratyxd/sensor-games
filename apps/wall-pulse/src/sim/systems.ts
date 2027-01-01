@@ -633,7 +633,7 @@ function processAlignmentWizard(
   const { keysPressed, keysDown, uiActions } = input;
 
   for (const act of uiActions) {
-    if (act.kind === 'align_cancel') {
+    if (act.kind === 'align_cancel' || act.kind === 'cancel_or_menu') {
       cancelAlignmentWizard(s);
       return;
     }
@@ -927,7 +927,7 @@ function processStandaloneBgCapture(
   const cancel =
     keysPressed.has('Escape') ||
     keysPressed.has('Backspace') ||
-    uiActions.some((a) => a.kind === 'align_cancel');
+    uiActions.some((a) => a.kind === 'align_cancel' || a.kind === 'cancel_or_menu');
   if (cancel) {
     cancelStandaloneBackgroundCapture(s, 'bg_cancelled');
     return;
@@ -1191,15 +1191,14 @@ export function stepWallPulse(
   // 1. Guided 4-Step Syncing Wizard has top priority
   if (s.alignStep !== 'none') {
     processAlignmentWizard(s, input, screenAspect, safeDt);
-    setCursorVisibility(s, s.alignStep === 'choose_mount');
+    setCursorVisibility(s, isChooseMountStep(s.alignStep) || s.menuOpen);
     stepRipples(s, safeDt);
     return;
   }
 
-  setCursorVisibility(s, false);
-
   // 2. Standalone Background Capture
   if (s.standaloneBgActive) {
+    setCursorVisibility(s, false);
     processStandaloneBgCapture(s, input, safeDt);
     stepRipples(s, safeDt);
     return;
@@ -1215,9 +1214,12 @@ export function stepWallPulse(
     return;
   }
 
-  // 4. ESC toggles 9-row menu (also clickable via top-left [ESC] MENU chip)
+  // 4. ESC / toggle_menu / cancel_or_menu toggles 9-row menu (also clickable via top-left [ESC] MENU chip)
+  const toggleMenuAction = input.uiActions.some(
+    (a) => a.kind === 'toggle_menu' || a.kind === 'cancel_or_menu',
+  );
   const openMenuClick = !s.menuOpen && input.uiActions.some((a) => a.kind === 'open_menu');
-  if (input.keysPressed.has('Escape') || openMenuClick) {
+  if (input.keysPressed.has('Escape') || toggleMenuAction || openMenuClick) {
     if (!s.menuOpen) {
       s.menuOpen = true;
       s.menuCursor = 0;
@@ -1235,7 +1237,7 @@ export function stepWallPulse(
     processCanvasWallHits(s, input);
   }
 
-  setCursorVisibility(s, isChooseMountStep(s.alignStep));
+  setCursorVisibility(s, isChooseMountStep(s.alignStep) || s.menuOpen);
   stepRipples(s, safeDt);
 }
 
@@ -1458,27 +1460,72 @@ export function applyHostState(
   if (typeof hostState.mouseTestEnabled === 'boolean') {
     s.mouseTestEnabled = hostState.mouseTestEnabled;
   }
-  if (typeof hostState.debugOverlay === 'boolean') {
-    s.debugOverlay = hostState.debugOverlay;
+
+  const nextDebug =
+    typeof hostState.debugOverlay === 'boolean'
+      ? hostState.debugOverlay
+      : typeof hostState.debugOverlayEnabled === 'boolean'
+        ? hostState.debugOverlayEnabled
+        : undefined;
+  if (typeof nextDebug === 'boolean') {
+    s.debugOverlay = nextDebug;
     syncDebugDotsDemand(s);
   }
-  if (typeof hostState.tuioEnabled === 'boolean') {
-    s.tuioEnabled = hostState.tuioEnabled;
+
+  const nestedTuio =
+    hostState.tuioStatus && typeof hostState.tuioStatus === 'object'
+      ? hostState.tuioStatus
+      : null;
+
+  const nextTuioEnabled =
+    typeof hostState.tuioEnabled === 'boolean'
+      ? hostState.tuioEnabled
+      : typeof nestedTuio?.enabled === 'boolean'
+        ? nestedTuio.enabled
+        : undefined;
+  if (typeof nextTuioEnabled === 'boolean') {
+    s.tuioEnabled = nextTuioEnabled;
   }
-  if (typeof hostState.tuioConnected === 'boolean') {
-    s.tuioConnected = hostState.tuioConnected;
+
+  const nextTuioConnected =
+    typeof hostState.tuioConnected === 'boolean'
+      ? hostState.tuioConnected
+      : typeof nestedTuio?.listening === 'boolean'
+        ? Boolean(nestedTuio.listening && (nestedTuio.enabled ?? s.tuioEnabled))
+        : undefined;
+  if (typeof nextTuioConnected === 'boolean') {
+    s.tuioConnected = nextTuioConnected;
   }
-  if (typeof hostState.tuioPort === 'number' && Number.isFinite(hostState.tuioPort)) {
-    s.tuioPort = Math.max(1, Math.round(hostState.tuioPort));
+
+  const nextTuioPort =
+    typeof hostState.tuioPort === 'number' && Number.isFinite(hostState.tuioPort)
+      ? hostState.tuioPort
+      : typeof nestedTuio?.udpPort === 'number' && Number.isFinite(nestedTuio.udpPort)
+        ? nestedTuio.udpPort
+        : undefined;
+  if (typeof nextTuioPort === 'number') {
+    s.tuioPort = Math.max(1, Math.round(nextTuioPort));
   }
-  if (typeof hostState.tuioPackets === 'number' && Number.isFinite(hostState.tuioPackets)) {
-    s.tuioPackets = Math.max(0, Math.round(hostState.tuioPackets));
+
+  const nextTuioPackets =
+    typeof hostState.tuioPackets === 'number' && Number.isFinite(hostState.tuioPackets)
+      ? hostState.tuioPackets
+      : typeof nestedTuio?.packetsReceived === 'number' &&
+          Number.isFinite(nestedTuio.packetsReceived)
+        ? nestedTuio.packetsReceived
+        : undefined;
+  if (typeof nextTuioPackets === 'number') {
+    s.tuioPackets = Math.max(0, Math.round(nextTuioPackets));
   }
-  if (
-    typeof hostState.tuioActiveCursors === 'number' &&
-    Number.isFinite(hostState.tuioActiveCursors)
-  ) {
-    s.tuioActiveCursors = Math.max(0, Math.round(hostState.tuioActiveCursors));
+
+  const nextTuioActiveCursors =
+    typeof hostState.tuioActiveCursors === 'number' && Number.isFinite(hostState.tuioActiveCursors)
+      ? hostState.tuioActiveCursors
+      : typeof nestedTuio?.activeCursors === 'number' && Number.isFinite(nestedTuio.activeCursors)
+        ? nestedTuio.activeCursors
+        : undefined;
+  if (typeof nextTuioActiveCursors === 'number') {
+    s.tuioActiveCursors = Math.max(0, Math.round(nextTuioActiveCursors));
   }
 }
 

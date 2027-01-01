@@ -84,6 +84,8 @@ export function createSingleHitPostMessage(
 
 /**
  * Builds the `sensorhub:host-state` message sent from SensorHub to embedded games and WallPulse.
+ * Sends both nested `tuioStatus` and flat TUIO fields, plus both `debugOverlay` and
+ * `debugOverlayEnabled`, so every consumer stays in sync.
  */
 export function createHostStateMessage(params: {
   readonly overlayOpen: boolean;
@@ -92,6 +94,12 @@ export function createHostStateMessage(params: {
   readonly tuioStatus: TuioBridgeStatus;
   readonly lidarState: LidarSidecarState;
 }): Record<string, unknown> {
+  const tuioEnabled = Boolean(params.tuioStatus.enabled);
+  const tuioConnected = Boolean(params.tuioStatus.enabled && params.tuioStatus.listening);
+  const tuioPort = params.tuioStatus.udpPort ?? params.settings.tuioPort;
+  const tuioPackets = Math.max(0, Math.round(params.tuioStatus.packetsReceived));
+  const tuioActiveCursors = Math.max(0, Math.round(params.tuioStatus.activeCursors));
+
   return {
     type: 'sensorhub:host-state',
     overlayOpen: params.overlayOpen,
@@ -99,9 +107,15 @@ export function createHostStateMessage(params: {
     masterVolume: params.settings.masterVolume,
     mouseTestEnabled: params.settings.mouseTestClickEnabled,
     kidsMode: params.settings.kidsMode,
+    debugOverlay: params.settings.debugOverlayEnabled,
     debugOverlayEnabled: params.settings.debugOverlayEnabled,
     showCrosshairs: params.settings.showCrosshairs,
     cursorVisible: params.cursorVisible,
+    tuioEnabled,
+    tuioConnected,
+    tuioPort,
+    tuioPackets,
+    tuioActiveCursors,
     tuioStatus: params.tuioStatus,
     lidarStatus: params.lidarState.status,
     calibration: params.lidarState.calibration,
@@ -119,14 +133,65 @@ export function createLidarEventMessage(event: LidarBridgeEvent): {
   };
 }
 
-export function createCommandMessage(command: 'get-diagnostics' | 'reset'): {
+export type SensorHubChildCommand =
+  | 'get-diagnostics'
+  | 'reset'
+  | 'start-sync'
+  | 'toggle-menu'
+  | 'cancel-or-menu';
+
+export function createCommandMessage(command: SensorHubChildCommand): {
   readonly type: 'sensorhub:command';
-  readonly command: 'get-diagnostics' | 'reset';
+  readonly command: SensorHubChildCommand;
 } {
   return {
     type: 'sensorhub:command',
     command,
   };
+}
+
+/**
+ * Decides whether a TUIO status update should be forwarded to an active embedded child
+ * via `sensorhub:host-state`. State transitions push immediately; ongoing packet count
+ * updates are throttled cleanly.
+ */
+export function shouldPushTuioStatusToChild(
+  prev: TuioBridgeStatus,
+  next: TuioBridgeStatus,
+  lastSentAtMs: number,
+  nowMs: number,
+  minIntervalMs = 500,
+): boolean {
+  if (
+    prev.enabled !== next.enabled ||
+    prev.listening !== next.listening ||
+    prev.udpPort !== next.udpPort ||
+    prev.activeCursors !== next.activeCursors ||
+    (prev.packetsReceived > 0) !== (next.packetsReceived > 0)
+  ) {
+    return true;
+  }
+  if (prev.packetsReceived !== next.packetsReceived && nowMs - lastSentAtMs >= minIntervalMs) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Maps parent-level fallback keys in WallPulse mode to `sensorhub:command` names so
+ * `O` and `Escape` never silently drop even if the parent Hub document temporarily held focus.
+ */
+export function resolveWallPulseFallbackCommand(
+  code: string,
+  key: string,
+): 'start-sync' | 'cancel-or-menu' | null {
+  if (code === 'KeyO' || key === 'o' || key === 'O') {
+    return 'start-sync';
+  }
+  if (code === 'Escape' || key === 'Escape') {
+    return 'cancel-or-menu';
+  }
+  return null;
 }
 
 function mapWallSourceToDebug(source: WallPointSource): DebugHitSource {
