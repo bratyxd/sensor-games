@@ -1,0 +1,37 @@
+appId: com.bratyxd.sensorhub
+productName: SensorHub
+directories:
+  output: release
+asar: true
+files:
+  - dist/**/*
+  - dist-web/**/*
+  - package.json
+  - "!src/**/*"
+  - "!tests/**/*"
+  - "!node_modules/**/*"
+  - node_modules/brought/package.json
+  - node_modules/brought/dist/**/*.js
+  - node_modules/brought/dist/**/*.cjs
+  - "!node_modules/brought/dist/cli/**/*"
+  - "!node_modules/brought/dist/testing/**/*"
+  - "!node_modules/brought/dist/vite/**/*"
+  - "!node_modules/brought/dist/physics2d/**/*"
+  - "!node_modules/brought/dist/physics3d/**/*"
+  - "!node_modules/brought/dist/render/**/*"
+  - "!node_modules/brought/dist/audio/**/*"
+extraResources:
+  - from: ../services/lidar-bridge/dist/LidarBridge.exe
+    to: lidar-bridge/LidarBridge.exe
+  - from: ../apps/wall-pulse/dist-web
+    to: wall-pulse
+  - from: ../games/target-pop/dist-web
+    to: bundled-games/target-pop/dist-web
+  - from: ../games/target-pop/game.json
+    to: bundled-games/target-pop/game.json
+  - from: ../games/target-pop/thumbnail.png
+    to: bundled-games/target-pop/thumbnail.png
+win:
+  target:
+    - dir
+  signAndEditExecutable: false

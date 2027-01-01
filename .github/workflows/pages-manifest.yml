@@ -87,6 +87,30 @@ jobs:
           fs.copyFileSync(manifestPath, path.join(siteDir, 'manifest.json'));
           fs.writeFileSync(path.join(siteDir, '.nojekyll'), '');
 
+          const broughtManifestPath = path.join(catalogDir, 'manifest-brought.json');
+          if (fs.existsSync(broughtManifestPath)) {
+            const broughtRaw = fs.readFileSync(broughtManifestPath, 'utf8');
+            const broughtManifest = JSON.parse(broughtRaw);
+            if (typeof broughtManifest.schemaVersion !== 'number' || broughtManifest.schemaVersion < 2) {
+              throw new Error('Invalid schemaVersion in catalog/manifest-brought.json');
+            }
+            if (!broughtManifest.hub || typeof broughtManifest.hub.version !== 'string') {
+              throw new Error('Missing hub metadata in catalog/manifest-brought.json');
+            }
+            if (!Array.isArray(broughtManifest.games)) {
+              throw new Error('games must be an array in catalog/manifest-brought.json');
+            }
+            const broughtEmails = broughtRaw.match(/\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g) || [];
+            const broughtDisallowed = broughtEmails.filter((e) => {
+              const domain = e.split('@')[1].toLowerCase();
+              return !['example.com', 'example.org', 'example.net', 'resend.dev', 'users.noreply.github.com'].includes(domain);
+            });
+            if (broughtDisallowed.length > 0) {
+              throw new Error('Disallowed email address found in catalog/manifest-brought.json');
+            }
+            fs.copyFileSync(broughtManifestPath, path.join(siteDir, 'manifest-brought.json'));
+          }
+
           const thumbsSrc = path.join(catalogDir, 'thumbnails');
           if (fs.existsSync(thumbsSrc)) {
             fs.cpSync(thumbsSrc, path.join(siteDir, 'thumbnails'), { recursive: true });

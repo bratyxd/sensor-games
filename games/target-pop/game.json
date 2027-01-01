@@ -1,12 +1,10 @@
 {
-  "schemaVersion": 1,
   "id": "target-pop",
-  "name": "Target Pop",
-  "version": "0.1.0",
-  "description": "High-contrast neon bullseye arcade wall game: throw soft sponge balls to pop coral, cyan, and golden bonus targets, build combos, and beat the 60-second clock.",
-  "entryType": "TargetPop.View.TargetPopPlugin",
-  "minHubVersion": "0.1.0",
-  "author": "Sensor Games Studio",
-  "tags": ["arcade", "targets", "co-op", "kindergarten-friendly", "60s-round"],
-  "thumbnail": "thumbnail.png"
+  "title": "Target Pop",
+  "version": "0.2.0",
+  "engine": "brought",
+  "entry": "dist-web/index.html",
+  "thumbnail": "thumbnail.png",
+  "minHubVersion": "0.3.0",
+  "description": "Pop colorful glowing targets on the interactive wall with soft balls!"
 }

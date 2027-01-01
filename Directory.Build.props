@@ -1,18 +1,6 @@
 <Project>
-  <!-- Optional local SDK pointer written by scripts/get_sdk.ps1 (gitignored) -->
-  <Import Project="$(MSBuildThisFileDirectory).bring-sdk.props"
-          Condition="Exists('$(MSBuildThisFileDirectory).bring-sdk.props')" />
-
+  <!-- Desktop CoreCLR (.NET 10) strict build defaults for services/lidar-bridge -->
   <PropertyGroup>
-    <!-- Resolve BringSdkDir (and mirror BringEngineDir for bring-game compatibility) -->
-    <BringSdkDir Condition="'$(BringSdkDir)' == '' and '$(BringEngineDir)' != ''">$(BringEngineDir)</BringSdkDir>
-    <BringSdkDir Condition="'$(BringSdkDir)' == '' and '$(BRING_SDK_DIR)' != ''">$(BRING_SDK_DIR)</BringSdkDir>
-    <BringSdkDir Condition="'$(BringSdkDir)' == '' and '$(BRING_ENGINE_DIR)' != ''">$(BRING_ENGINE_DIR)</BringSdkDir>
-    <BringSdkDir Condition="'$(BringSdkDir)' == '' and '$(USERPROFILE)' != ''">$(USERPROFILE)\.bring\sdk\v0.26.0</BringSdkDir>
-    <BringSdkDir Condition="'$(BringSdkDir)' == '' and '$(HOME)' != ''">$(HOME)/.bring/sdk/v0.26.0</BringSdkDir>
-    <BringEngineDir Condition="'$(BringEngineDir)' == ''">$(BringSdkDir)</BringEngineDir>
-
-    <!-- Desktop CoreCLR (.NET 10) strict build defaults -->
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>disable</ImplicitUsings>

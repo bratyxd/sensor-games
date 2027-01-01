@@ -1,0 +1,38 @@
+{
+  "name": "target-pop",
+  "version": "0.2.0",
+  "description": "Target Pop — interactive wall arcade game powered by Brought Engine",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --type-aware",
+    "lint:ritmo": "ritmo-devtools lint src/lint.ts",
+    "test": "vitest run",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test"
+  },
+  "dependencies": {
+    "@typeonce/ritmo": "0.30.0",
+    "@typeonce/ritmo-browser": "0.30.0",
+    "brought": "file:../../../../engines/brought",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@typeonce/oxlint-plugin-ritmo": "0.30.0",
+    "@typeonce/ritmo-devtools": "0.30.0",
+    "@types/node": "24.19.5",
+    "@types/web": "0.0.369",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "playwright": "1.66.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

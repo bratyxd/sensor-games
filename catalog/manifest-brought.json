@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 2,
+  "engine": "brought",
+  "generatedAt": "2027-01-01T00:00:00Z",
+  "hub": {
+    "version": "0.3.0",
+    "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/tag/hub-v0.3.0",
+    "releaseNotesUrl": "https://github.com/bratyxd/sensor-games/releases/tag/hub-v0.3.0",
+    "publishedAt": "2027-01-01T00:00:00Z"
+  },
+  "games": [
+    {
+      "id": "target-pop",
+      "title": "Target Pop",
+      "name": "Target Pop",
+      "version": "0.2.0",
+      "engine": "brought",
+      "entry": "dist-web/index.html",
+      "description": "High-contrast neon bullseye arcade wall game: throw soft sponge balls to pop coral, cyan, and golden bonus targets, build combos, and beat the 60-second clock.",
+      "minHubVersion": "0.3.0",
+      "author": "Sensor Games Studio",
+      "tags": [
+        "arcade",
+        "targets",
+        "co-op",
+        "kindergarten-friendly",
+        "60s-round"
+      ],
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sizeBytes": 0,
+      "downloadUrl": "https://github.com/bratyxd/sensor-games/releases/download/game-target-pop-v0.2.0/target-pop-v0.2.0-brought.zip",
+      "thumbnailUrl": "https://bratyxd.github.io/sensor-games/thumbnails/target-pop.png",
+      "publishedAt": "2027-01-01T00:00:00Z"
+    }
+  ]
+}

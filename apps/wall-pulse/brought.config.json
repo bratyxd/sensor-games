@@ -1,0 +1,19 @@
+{
+  "id": "wall-pulse",
+  "name": "WallPulse",
+  "version": "0.2.0",
+  "targetFps": 60,
+  "renderer": {
+    "preference": ["webgpu", "webgl"],
+    "webgpuRequiredOnDesktop": false,
+    "requireWebGpu": false,
+    "antialias": true,
+    "autoDensity": true,
+    "backgroundColor": "#090d16",
+    "powerPreference": "high-performance"
+  },
+  "web": {
+    "base": "./",
+    "outDir": "dist-web"
+  }
+}

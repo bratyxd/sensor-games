@@ -1,21 +1,22 @@
-# Target Pop!
+# Target Pop (Brought Engine)
 
-High-contrast neon arcade bullseye game built for a `3.0m x 2.0m` interactive projection wall with Slamtec RPLIDAR + `8-10 cm` soft PU sponge balls.
+High-contrast neon bullseye interactive wall arcade game built on **Brought Engine** (`brought`, `brought/wall`, `brought/render`, `brought/audio`) and Ritmo ECS.
 
-## Gameplay & Interactive-Wall Ergonomics
+## Features
+- **100% wall-hittable flow**: `Title` (`THROW TO PLAY`, `KIDS MODE` toggle) -> `Playing` (60s round with 5-second countdown ticks) -> `RoundOver` (score/best/hits/accuracy/max-combo + `PLAY AGAIN`), with `Space`/`Enter` keyboard fallback.
+- **Unified multi-ball wall input (`brought/wall`)**: Consumes all simultaneous `snapshot.pressed` impacts per 60 Hz tick from TUIO 1.1, RPLIDAR (via SensorHub `postMessage` or `?tuioWs=`), and pointer fallback (`mouseTestEnabled`).
+- **3 Target Types** (3:2 physical aspect circular hitboxes, 0.92x forgiving visual rims across 16:9 / 3:2 / 4:3):
+  - **Coral** (100 pts, static)
+  - **Cyan** (150 pts, horizontal drift + wall bounce, slower in Kids Mode)
+  - **Gold** (300 pts + `+2` combo)
+- **Kindergarten Mode**: Lower-75% wall spawns (`v in [0.30, 0.88]`), `1.25x` hitbox radii, `1.35x` lifetimes, and slower cyan drift.
+- **SensorHub Protocol**: `sensorhub:child-ready`, `sensorhub:host-state`, `sensorhub:command` (`get-diagnostics`, `reset`), `sensorhub:diagnostics`, and `sensorhub:hit-echo`.
 
-- **Throw to Play**: Hit the glowing **THROW TO PLAY** wall target on the title screen to start a 60-second round (or toggle **KIDS MODE** right on the wall).
-- **Target Types** (generous physical hitboxes `>= 22-26 cm`, spaced apart to respect LiDAR's `220 mm` debounce radius):
-  - **Neon Coral Bullseye**: `100` base pts, steady.
-  - **Electric Cyan Target**: `150` base pts, gently drifting.
-  - **Golden Bonus Star**: `300` base pts + `+2` combo boost, shorter lifetime.
-- **Combo Multiplier**: Chain hits to climb from `x1` -> `x2` -> `x3` -> `x4` -> `x5` (resets on miss or after 4 s idle).
-- **Instant Impact Feedback**: Every ball impact renders immediate visual + synthesized WAV audio confirmation right at `(u, v)` — expanding neon splash rings, radial spark bursts, and floating static score popups on hit; subtle cool-blue ripples and soft thuds on miss.
-- **Kindergarten Mode**: When Hub's `RuntimeFlags.KindergartenMode` or the wall **KIDS MODE** toggle is enabled, spawns stay strictly inside the lower 75% of the wall (`v ∈ [0.30, 0.88]`), hitboxes enlarge by `+25%`, and target lifetimes extend by `+35%`.
-- **Zero-Operator Replay**: At round end, throw any ball at the lower-wall **PLAY AGAIN** button to start the next group immediately.
-
-## Build & Verification
-
-- Plugin build: `dotnet build games/target-pop/TargetPop.csproj -c Release`
-- Simulation unit tests: `dotnet test games/target-pop/tests/SimTests/SimTests.csproj -c Release` (or `dotnet run`)
-- Deterministic playtest script: `games/target-pop/playtest/round.json`
+## Scripts
+```bash
+pnpm install
+pnpm run typecheck
+pnpm run lint
+pnpm test
+pnpm run build
+```

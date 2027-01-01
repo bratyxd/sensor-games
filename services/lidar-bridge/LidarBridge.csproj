@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>LidarBridge</RootNamespace>
+    <AssemblyName>LidarBridge</AssemblyName>
+    <Version>1.0.0</Version>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.IO.Ports" Version="10.0.16" />
+    <InternalsVisibleTo Include="LidarBridge.Tests" />
+  </ItemGroup>
+
+  <!-- Exclude nested test project sources from the sidecar executable -->
+  <ItemGroup>
+    <Compile Remove="LidarBridge.Tests\**\*.cs" />
+    <Content Remove="LidarBridge.Tests\**\*" />
+    <None Remove="LidarBridge.Tests\**\*" />
+  </ItemGroup>
+</Project>

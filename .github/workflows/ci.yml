@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  dotnet-build-test:
-    name: Build & Test (.NET 10 + Bring SDK)
+  lidar-bridge:
+    name: LidarBridge (.NET 10 Build & Tests)
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -23,102 +23,81 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Cache Bring Engine SDK v0.26.0
-        uses: actions/cache@v4
+      - name: Build LidarBridge (Release)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build services/lidar-bridge/LidarBridge.csproj -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run LidarBridge.Tests (Release)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet test services/lidar-bridge/LidarBridge.Tests/LidarBridge.Tests.csproj -c Release --nologo --verbosity normal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  brought-apps:
+    name: Brought Apps (Target Pop, WallPulse, SensorHub)
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - name: Checkout sensor-games
+        uses: actions/checkout@v4
         with:
-          path: ~/.bring/sdk/v0.26.0
-          key: bring-sdk-v0.26.0-${{ runner.os }}
+          path: games/sensor-games
 
-      - name: Fetch Bring Engine SDK v0.26.0
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: powershell
+      - name: Checkout bratyxd/brought
+        uses: actions/checkout@v4
+        with:
+          repository: bratyxd/brought
+          ref: main
+          path: engines/brought
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '12.31.0'
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: |
+            engines/brought/pnpm-lock.yaml
+            games/sensor-games/games/target-pop/pnpm-lock.yaml
+            games/sensor-games/apps/wall-pulse/pnpm-lock.yaml
+            games/sensor-games/hub/pnpm-lock.yaml
+
+      - name: Install & Build Brought Engine
+        working-directory: engines/brought
         run: |
-          $ErrorActionPreference = 'Stop'
-          & powershell -NoProfile -ExecutionPolicy Bypass -File scripts/get_sdk.ps1 -Version v0.26.0
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm install --frozen-lockfile
+          pnpm run build
 
-      - name: Build SensorGames.sln (Release)
-        shell: powershell
+      - name: Target Pop — Install, Check & Build
+        working-directory: games/sensor-games/games/target-pop
         run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet build SensorGames.sln -c Release --nologo
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm run build
 
-      - name: Run SensorHub.Tests & All SimTests
-        shell: powershell
+      - name: WallPulse — Install, Check & Build
+        working-directory: games/sensor-games/apps/wall-pulse
         run: |
-          $ErrorActionPreference = 'Stop'
+          pnpm install --frozen-lockfile
+          pnpm run check
+          pnpm run build
 
-          $hubTests = 'tests/SensorHub.Tests/SensorHub.Tests.csproj'
-          if (Test-Path $hubTests) {
-            Write-Host "Running $hubTests..."
-            dotnet test $hubTests -c Release --no-build --nologo --verbosity normal
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-          $simProjects = @()
-          foreach ($root in @('template', 'games')) {
-            if (Test-Path $root) {
-              $simProjects += Get-ChildItem -Path $root -Recurse -Filter '*SimTests*.csproj' -File | Sort-Object FullName
-            }
-          }
-
-          foreach ($proj in $simProjects) {
-            Write-Host "Running SimTests: $($proj.FullName)..."
-            $raw = Get-Content -LiteralPath $proj.FullName -Raw -Encoding UTF8
-            if ($raw -match 'Microsoft\.NET\.Test\.Sdk' -or $raw -match '<PackageReference\s+Include="xunit') {
-              dotnet test $proj.FullName -c Release --nologo --verbosity normal
-            }
-            else {
-              dotnet run --project $proj.FullName -c Release --nologo
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Enforce Zero Loose Textures in Game/Template Runtime Folders
-        shell: powershell
+      - name: SensorHub — Install, Typecheck, Test & Build
+        working-directory: games/sensor-games/hub
         run: |
-          $ErrorActionPreference = 'Stop'
-          $badExts = @('.png', '.jpg', '.jpeg', '.bmp', '.tga')
-          $offenders = @()
-          foreach ($root in @('games', 'template')) {
-            if (-not (Test-Path $root)) { continue }
-            foreach ($dir in @(Get-ChildItem -Path $root -Directory -ErrorAction SilentlyContinue)) {
-              if ($null -eq $dir) { continue }
-              foreach ($sub in @('assets', 'bundles')) {
-                $target = Join-Path $dir.FullName $sub
-                if (-not (Test-Path $target)) { continue }
-                foreach ($f in @(Get-ChildItem -Path $target -Recurse -File -ErrorAction SilentlyContinue)) {
-                  if ($null -eq $f) { continue }
-                  if ($badExts -contains $f.Extension.ToLowerInvariant()) {
-                    $offenders += $f.FullName
-                  }
-                }
-              }
-            }
-          }
-          if ($offenders.Count -gt 0) {
-            Write-Error ("Loose texture(s) found inside assets/ or bundles/:`n" + ($offenders -join "`n"))
-            exit 1
-          }
-          Write-Host 'Zero loose textures found inside assets/ or bundles/.'
-
-      - name: Validate PowerShell Script Syntax
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $scripts = Get-ChildItem -Path scripts -Filter '*.ps1' -File
-          foreach ($s in $scripts) {
-            $tokens = $null
-            $errors = $null
-            [void][System.Management.Automation.Language.Parser]::ParseFile($s.FullName, [ref]$tokens, [ref]$errors)
-            if ($errors -and $errors.Count -gt 0) {
-              $msg = ($errors | ForEach-Object { "$($_.Extent.StartLineNumber):$($_.Extent.StartColumnNumber) $($_.Message)" }) -join "`n"
-              throw "PowerShell syntax error(s) in $($s.FullName):`n$msg"
-            }
-            Write-Host "AST OK: $($s.Name)"
-          }
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          pnpm run build
 
   feedback-worker:
     name: Feedback Worker (Node 24 + TypeScript + Vitest)
@@ -164,21 +143,21 @@ jobs:
           const fs = require('node:fs');
           const path = require('node:path');
 
-          const manifestPath = 'catalog/manifest.json';
-          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-          if (typeof manifest.schemaVersion !== 'number' || manifest.schemaVersion < 1) {
+          const legacyManifestPath = 'catalog/manifest.json';
+          const legacyManifest = JSON.parse(fs.readFileSync(legacyManifestPath, 'utf8'));
+          if (typeof legacyManifest.schemaVersion !== 'number' || legacyManifest.schemaVersion < 1) {
             throw new Error('catalog/manifest.json: invalid schemaVersion');
           }
-          if (typeof manifest.generatedAt !== 'string') {
+          if (typeof legacyManifest.generatedAt !== 'string') {
             throw new Error('catalog/manifest.json: generatedAt must be a string');
           }
-          if (!manifest.hub || typeof manifest.hub.version !== 'string') {
+          if (!legacyManifest.hub || typeof legacyManifest.hub.version !== 'string') {
             throw new Error('catalog/manifest.json: missing hub.version');
           }
-          if (!Array.isArray(manifest.games)) {
+          if (!Array.isArray(legacyManifest.games)) {
             throw new Error('catalog/manifest.json: games must be an array');
           }
-          for (const g of manifest.games) {
+          for (const g of legacyManifest.games) {
             for (const req of ['id', 'name', 'version', 'sha256', 'downloadUrl']) {
               if (typeof g[req] !== 'string' || g[req].length === 0) {
                 throw new Error(`catalog/manifest.json: game '${g.id || '?'}' missing '${req}'`);
@@ -188,16 +167,47 @@ jobs:
               throw new Error(`catalog/manifest.json: game '${g.id}' has invalid sha256`);
             }
           }
-          console.log(`Validated ${manifestPath} (schemaVersion=${manifest.schemaVersion}, games=${manifest.games.length})`);
+          console.log(`Validated ${legacyManifestPath} (schemaVersion=${legacyManifest.schemaVersion}, games=${legacyManifest.games.length})`);
 
-          for (const root of ['games', 'template']) {
-            if (!fs.existsSync(root)) continue;
-            for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+          const broughtManifestPath = 'catalog/manifest-brought.json';
+          const broughtManifest = JSON.parse(fs.readFileSync(broughtManifestPath, 'utf8'));
+          if (typeof broughtManifest.schemaVersion !== 'number' || broughtManifest.schemaVersion < 2) {
+            throw new Error('catalog/manifest-brought.json: invalid schemaVersion');
+          }
+          if (broughtManifest.engine !== 'brought') {
+            throw new Error('catalog/manifest-brought.json: engine must be "brought"');
+          }
+          if (typeof broughtManifest.generatedAt !== 'string') {
+            throw new Error('catalog/manifest-brought.json: generatedAt must be a string');
+          }
+          if (!broughtManifest.hub || typeof broughtManifest.hub.version !== 'string') {
+            throw new Error('catalog/manifest-brought.json: missing hub.version');
+          }
+          if (!Array.isArray(broughtManifest.games)) {
+            throw new Error('catalog/manifest-brought.json: games must be an array');
+          }
+          for (const g of broughtManifest.games) {
+            for (const req of ['id', 'title', 'version', 'engine', 'entry', 'sha256', 'downloadUrl']) {
+              if (typeof g[req] !== 'string' || g[req].length === 0) {
+                throw new Error(`catalog/manifest-brought.json: game '${g.id || '?'}' missing '${req}'`);
+              }
+            }
+            if (!/^[0-9a-f]{64}$/.test(g.sha256)) {
+              throw new Error(`catalog/manifest-brought.json: game '${g.id}' has invalid sha256`);
+            }
+          }
+          console.log(`Validated ${broughtManifestPath} (schemaVersion=${broughtManifest.schemaVersion}, games=${broughtManifest.games.length})`);
+
+          if (fs.existsSync('games')) {
+            for (const entry of fs.readdirSync('games', { withFileTypes: true })) {
               if (!entry.isDirectory()) continue;
-              const gj = path.join(root, entry.name, 'game.json');
+              const gj = path.join('games', entry.name, 'game.json');
               if (!fs.existsSync(gj)) continue;
               const data = JSON.parse(fs.readFileSync(gj, 'utf8'));
-              for (const req of ['id', 'name', 'version', 'entryType']) {
+              const requiredFields = data.engine === 'brought'
+                ? ['id', 'title', 'version', 'engine', 'entry']
+                : ['id', 'name', 'version', 'entryType'];
+              for (const req of requiredFields) {
                 if (typeof data[req] !== 'string' || data[req].trim().length === 0) {
                   throw new Error(`${gj}: missing required field '${req}'`);
                 }
@@ -242,6 +252,7 @@ jobs:
 
           const emailRe = /\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g;
           const binaryExt = /\.(png|jpg|jpeg|bmp|tga|ico|wav|ogg|mp3|ttf|otf|glb|bpack|zip|dll|exe|pdf|woff2?)$/i;
+          const skipLockfileRe = /(?:^|\/)pnpm-lock\.yaml$/i;
 
           const files = execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
             .split('\0')
@@ -249,7 +260,7 @@ jobs:
 
           const findings = [];
           for (const file of files) {
-            if (binaryExt.test(file) || !fs.existsSync(file)) continue;
+            if (binaryExt.test(file) || skipLockfileRe.test(file) || !fs.existsSync(file)) continue;
             const buf = fs.readFileSync(file);
             if (buf.includes(0)) continue;
             const text = buf.toString('utf8');

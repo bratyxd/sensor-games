@@ -1,0 +1,39 @@
+{
+  "id": "target-pop",
+  "name": "Target Pop",
+  "version": "0.2.0",
+  "targetFps": 60,
+  "renderer": {
+    "preference": [
+      "webgpu",
+      "webgl"
+    ],
+    "webgpuRequiredOnDesktop": false,
+    "requireWebGpu": false,
+    "antialias": true,
+    "autoDensity": true,
+    "backgroundColor": "#0c1028",
+    "powerPreference": "high-performance"
+  },
+  "desktop": {
+    "title": "Target Pop",
+    "appId": "com.sensorgames.target-pop",
+    "windowMode": "borderless",
+    "width": 1280,
+    "height": 720,
+    "minWidth": 640,
+    "minHeight": 360,
+    "resizable": true,
+    "backgroundColor": "#0c1028",
+    "toggleFullscreenKey": "F11",
+    "crossOriginIsolated": false,
+    "webgpuRequiredOnDesktop": false,
+    "webgpuUnsafe": false,
+    "scheme": "brought",
+    "distWebDir": "dist-web"
+  },
+  "web": {
+    "base": "./",
+    "outDir": "dist-web"
+  }
+}
